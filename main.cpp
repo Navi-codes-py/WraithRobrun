@@ -496,14 +496,13 @@ static void doSmoothAimbot() {
 
     float cx = g_sw * 0.5f, cy = g_sh * 0.5f;
     float tx = (g_lastPlayerBox.x0 + g_lastPlayerBox.x1) * 0.5f;
-    float ty = (cfg_bone == 0) ? g_lastPlayerBox.y0 + 20.f
-                               : (g_lastPlayerBox.y0 + g_lastPlayerBox.y1) * 0.5f;
+    float ty = (config_bone == 0) ? g_lastPlayerBox.y0 + 20.f
+                                  : (g_lastPlayerBox.y0 + g_lastPlayerBox.y1) * 0.5f;
 
     float dx = tx - cx, dy = ty - cy;
     float fovr = std::sqrt(dx*dx + dy*dy);
     if (fovr > cfg_a_fov) return;
 
-    // reaction delay
     DWORD now = GetTickCount();
     if (g_aimStart == 0) g_aimStart = now;
     if (now - g_aimStart < (DWORD)cfg_a_delay_ms) return;
