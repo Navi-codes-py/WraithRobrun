@@ -6,6 +6,7 @@
 #define WIDEN(x)  WIDEN2(x)
 
 #include <windows.h>
+#include <winternl.h>
 #include <d3d11.h>
 #include <dxgi.h>
 #include <dwmapi.h>
@@ -354,16 +355,17 @@ static void findOffsets() {
     if (!g_camMatrix) R.fail("CameraMatrix","no view-projection found");
 
     if (uintptr_t up = P.ptr(game + OFF_GAME_UPDATERS)) {
-        for (int i=0;i<16;++i) {
-            uintptr_t u = P.ptr(up + 0x20 + i*8);
-            if (!u) break;
-            uintptr_t aim = P.ptr(u + OFF_BU_AIMTARGET);
-            if (aim) {
+        HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, P.pid);
+        if (h) {
+            for (int i=0;i<16;++i) {
+                uintptr_t u = P.ptr(up + 0x20 + i*8);
+                if (!u) break;
+                uintptr_t aim = P.ptr(u + OFF_BU_AIMTARGET);
+                if (!aim) continue;
                 uintptr_t rot = P.ptr(aim + 0x10);
                 if (rot) {
                     float f[12]{}; SIZE_T g=0;
-                    HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, P.pid);
-                    if (h) { ReadProcessMemory(h,(LPCVOID)rot,f,sizeof(f),&g); CloseHandle(h); }
+                    ReadProcessMemory(h,(LPCVOID)rot,f,sizeof(f),&g);
                     char b[256];
                     snprintf(b,sizeof(b),
                       "[INFO] RotationInput 0x%llX  %.3f %.3f %.3f %.3f %.3f %.3f %.3f %.3f %.3f %.3f %.3f %.3f",
@@ -372,6 +374,7 @@ static void findOffsets() {
                 }
                 break;
             }
+            CloseHandle(h);
         }
     }
 
@@ -396,18 +399,20 @@ static Proj worldToScreen(const float m[16], float wx,float wy,float wz, float s
 struct Box { bool valid=false; float x0=0,y0=0,x1=0,y1=0,dist=0; };
 static Box g_lastPlayerBox;
 
+static void invalidatePlayerBox() { g_lastPlayerBox = Box{}; }
+
 // ============================ ESP (blue accent) =============================
 static void drawPlayerEsp(ImDrawList* dl, float sw, float sh) {
-    if (!cfg_esp || !g_camMatrix || !P.pid) return;
+    if (!cfg_esp || !g_camMatrix || !P.pid) { invalidatePlayerBox(); return; }
     if ((g_rng() % 16) == 0) return;
 
     refreshChain();
-    if (!g_chain.bm) return;
+    if (!g_chain.bm) { invalidatePlayerBox(); return; }
 
     HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, P.pid);
-    if (!h) return;
+    if (!h) { invalidatePlayerBox(); return; }
     float m[16];
-    if (!P.rdOpen(h, g_camMatrix, m)) { CloseHandle(h); return; }
+    if (!P.rdOpen(h, g_camMatrix, m)) { CloseHandle(h); invalidatePlayerBox(); return; }
 
     g_lastPlayerBox.valid = false;
 
@@ -489,7 +494,9 @@ static void drawPlayerEsp(ImDrawList* dl, float sw, float sh) {
 }
 
 static void drawWorldEsp(ImDrawList* dl, float sw, float sh) {
-    if (!cfg_w_esp || !g_camMatrix || !P.pid || !g_chain.bm) return;
+    if (!cfg_w_esp || !g_camMatrix || !P.pid) return;
+    refreshChain();
+    if (!g_chain.bm) return;
     HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, P.pid);
     if (!h) return;
     float m[16];
@@ -532,6 +539,7 @@ static DWORD g_tbNextClick = 0;
 
 static void doTriggerbot() {
     if (!cfg_tb || !cfg_tb_key || !keyDown(cfg_tb_key)) return;
+    if (!cfg_esp) { g_tbNextClick = GetTickCount(); return; }
     if (!g_lastPlayerBox.valid) return;
     if (g_lastPlayerBox.dist > cfg_tb_maxdist) return;
 
@@ -566,6 +574,7 @@ static DWORD g_aimStart = 0;
 
 static void doSmoothAimbot() {
     if (!cfg_aim || !cfg_aim_key || !keyDown(cfg_aim_key)) { g_aimStart = 0; return; }
+    if (!cfg_esp) { g_aimStart = 0; return; }
     if (!g_lastPlayerBox.valid) return;
     if (g_lastPlayerBox.dist > cfg_a_maxdist) return;
 
@@ -616,6 +625,10 @@ static void updateBounds() {
     ClientToScreen(g_gameHwnd, &br);
     int w = br.x - tl.x, h = br.y - tl.y;
     if (w <= 0 || h <= 0) return;
+
+    g_sw = (float)w;
+    g_sh = (float)h;
+
     RECT cur{}; GetWindowRect(g_overlayHwnd, &cur);
     if (cur.left == tl.x && cur.top == tl.y &&
         cur.right - cur.left == w && cur.bottom - cur.top == h) return;
@@ -625,7 +638,6 @@ static void updateBounds() {
 // ============================ GENGAR SPRITE =================================
 static ID3D11ShaderResourceView* g_gengarTex = nullptr;
 
-// 24x24 Gengar — real sprite, ASCII map (row-major, top-left)
 static const char* GENGAR_MAP[24] = {
     "........................",
     "..PP..............PP....",
@@ -702,14 +714,15 @@ static void makeGengarTexture(ID3D11Device* dev) {
 // ============================ ANIMATION SYSTEM ==============================
 static std::unordered_map<ImGuiID, float> g_anim;
 
+static float lerpf(float a, float b, float t) { return a + (b - a) * t; }
+
 static float animLerp(ImGuiID id, float target, float speed, float dt) {
     float& cur = g_anim[id];
-    cur = ImLerp(cur, target, 1.f - expf(-speed * dt));
+    cur = lerpf(cur, target, 1.f - expf(-speed * dt));
     if (fabsf(cur - target) < 0.0005f) cur = target;
     return cur;
 }
 
-// Applies style-alpha into a packed ImU32 color (multiplies existing alpha)
 static ImU32 colA(ImU32 c, float a) {
     ImU32 base = (c >> IM_COL32_A_SHIFT) & 0xFF;
     ImU32 na = (ImU32)(base * a);
@@ -734,20 +747,17 @@ static void ApplyWraithTheme() {
 
 // ============================ KEY CAPTURE ===================================
 static void updateKeyCapture() {
-    static bool prevDown = false;
-    if (!cfg_waitkey) { prevDown = false; return; }
+    if (!cfg_waitkey) return;
     for (int k = 1; k < 256; ++k) {
-        bool down = (GetAsyncKeyState(k) & 0x8000) != 0;
-        if (down && !prevDown) {
+        if (GetAsyncKeyState(k) & 0x8000) {
             switch (cfg_waitkey) {
                 case 1: cfg_menu_key = k; break;
                 case 4: cfg_tb_key   = k; break;
                 case 5: cfg_aim_key  = k; break;
             }
-            cfg_waitkey = 0; prevDown = false; return;
+            cfg_waitkey = 0; return;
         }
     }
-    prevDown = false;
 }
 
 // ============================ CUSTOM WIDGETS ================================
@@ -760,7 +770,7 @@ static void PillToggle(const char* id, float w, float h, bool* v) {
     ImU32 track = (*v) ? IM_COL32(59,130,246,255) : IM_COL32(38,38,42,255);
     dl->AddRectFilled(p, ImVec2(p.x+w, p.y+h), track, h*0.5f);
     float r = h*0.5f - 2.f;
-    float tx = ImLerp(p.x+h*0.5f, p.x+w-h*0.5f, t);
+    float tx = lerpf(p.x+h*0.5f, p.x+w-h*0.5f, t);
     dl->AddCircleFilled(ImVec2(tx, p.y+h*0.5f), r, IM_COL32(255,255,255,255));
 }
 
@@ -787,7 +797,7 @@ static bool SliderFloatC(const char* id, float* v, float vmin, float vmax, const
     float aT = animLerp(ImGui::GetID(id), targetT, active ? 30.f : 16.f, dt);
 
     dl->AddRectFilled(p, ImVec2(p.x+w, p.y+h), IM_COL32(28,28,32,255), h*0.5f);
-    float fillW = ImLerp(0.f, w, aT);
+    float fillW = lerpf(0.f, w, aT);
     if (active) dl->AddRectFilled(p, ImVec2(p.x+w, p.y+h), IM_COL32(59,130,246,40), h*0.5f);
     dl->AddRectFilled(p, ImVec2(p.x+fillW, p.y+h), IM_COL32(59,130,246,255), h*0.5f);
 
@@ -798,6 +808,8 @@ static bool SliderFloatC(const char* id, float* v, float vmin, float vmax, const
 
     if (hovered || active)
         dl->AddCircleFilled(ImVec2(p.x+fillW, p.y+h*0.5f), active?7.f:5.f, IM_COL32(255,255,255,240));
+    // keep ImGui cursor advancing past the widget
+    ImGui::SetCursorScreenPos(ImVec2(p.x, p.y + h + 2.f));
     return changed;
 }
 
@@ -838,7 +850,6 @@ static void Sidebar(float x, float y, float w, float h, float alpha) {
                     act ? colA(IM_COL32(255,255,255,255), alpha) : colA(IM_COL32(85,85,90,255), alpha), kTabs[i]);
         dl->AddText(ImVec2(inside.x, inside.y+18),
                     act ? colA(IM_COL32(180,180,190,220), alpha) : colA(IM_COL32(55,55,60,255), alpha), kTabSubs[i]);
-        ImGui::Dummy(ImVec2(0,0));
     }
 }
 
@@ -948,21 +959,21 @@ static void Right(float x, float y, float w, float h) {
     float topH = h * 0.62f;
     float botY = y + topH + 12.f, botH = y + h - botY;
 
-    // top card
     dl->AddRectFilled(ImVec2(x,y), ImVec2(x+w,y+topH), IM_COL32(20,20,22,255), 16.f);
     dl->AddRect(ImVec2(x,y), ImVec2(x+w,y+topH), IM_COL32(34,34,37,255), 16.f);
     dl->AddText(ImVec2(x+16, y+14), IM_COL32(130,138,152,255), "Settings");
 
     float sw_ = w - 28.f;
     ImGui::SetCursorScreenPos(ImVec2(x+14, y+44));
+    ImGui::BeginGroup();
     switch (g_selTab) {
         case 0:
-            ImGui::TextUnformatted("Smooth");   SliderFloatC("##smooth", &cfg_smooth, 0.05f, 1.f, "%.2f", sw_);
-            ImGui::TextUnformatted("Aim FOV");  SliderFloatC("##afov", &cfg_a_fov, 20.f, 400.f, "%.0f", sw_);
-            ImGui::TextUnformatted("Aim dist"); SliderFloatC("##adist", &cfg_a_maxdist, 20.f, 800.f, "%.0f", sw_);
-            ImGui::TextUnformatted("Aim delay");SliderFloatC("##adel", &cfg_a_delay_ms, 0.f, 400.f, "%.0f", sw_);
-            ImGui::TextUnformatted("TB delay"); SliderFloatC("##tbdel", &cfg_tb_delay_ms, 0.f, 200.f, "%.0f", sw_);
-            ImGui::TextUnformatted("TB jitter");SliderFloatC("##tbjit", &cfg_tb_jitter_ms, 0.f, 60.f, "%.0f", sw_);
+            ImGui::TextUnformatted("Smooth");    SliderFloatC("##smooth", &cfg_smooth, 0.05f, 1.f, "%.2f", sw_);
+            ImGui::TextUnformatted("Aim FOV");   SliderFloatC("##afov", &cfg_a_fov, 20.f, 400.f, "%.0f", sw_);
+            ImGui::TextUnformatted("Aim dist");  SliderFloatC("##adist", &cfg_a_maxdist, 20.f, 800.f, "%.0f", sw_);
+            ImGui::TextUnformatted("Aim delay"); SliderFloatC("##adel", &cfg_a_delay_ms, 0.f, 400.f, "%.0f", sw_);
+            ImGui::TextUnformatted("TB delay");  SliderFloatC("##tbdel", &cfg_tb_delay_ms, 0.f, 200.f, "%.0f", sw_);
+            ImGui::TextUnformatted("TB jitter"); SliderFloatC("##tbjit", &cfg_tb_jitter_ms, 0.f, 60.f, "%.0f", sw_);
             break;
         case 1:
             ImGui::TextUnformatted("Box thickness"); SliderFloatC("##bth", &cfg_box_thick, 0.8f, 4.f, "%.1f", sw_);
@@ -986,8 +997,8 @@ static void Right(float x, float y, float w, float h) {
             ImGui::EndChild();
             break;
     }
+    ImGui::EndGroup();
 
-    // bottom card: 3-box preset grid
     dl->AddRectFilled(ImVec2(x,botY), ImVec2(x+w,botY+botH), IM_COL32(20,20,22,255), 16.f);
     dl->AddRect(ImVec2(x,botY), ImVec2(x+w,botY+botH), IM_COL32(34,34,37,255), 16.f);
     dl->AddText(ImVec2(x+16, botY+14), IM_COL32(130,138,152,255), "Target Bone");
@@ -996,6 +1007,7 @@ static void Right(float x, float y, float w, float h) {
     for (int i = 0; i < 3; ++i) {
         ImGui::PushID(i+50);
         ImVec2 p(x+14+i*(bw+8), by);
+        ImGui::SetCursorScreenPos(p);
         if (ImGui::InvisibleButton("##bone", ImVec2(bw,bh))) config_bone = i;
         dl->AddRectFilled(p, ImVec2(p.x+bw, p.y+bh), IM_COL32(26,26,29,255), 12.f);
         if (config_bone == i) dl->AddRect(p, ImVec2(p.x+bw,p.y+bh), IM_COL32(43,91,158,255), 12.f);
@@ -1018,10 +1030,8 @@ static void drawMenu() {
     ImDrawList* dl = ImGui::GetWindowDrawList();
     float dt = ImGui::GetIO().DeltaTime;
 
-    float openT = animLerp(ImGui::GetID("##menuopen"), cfg_open ? 1.f : 0.f, 14.f, dt);
-    float alpha = openT;
+    float alpha = animLerp(ImGui::GetID("##menuopen"), cfg_open ? 1.f : 0.f, 14.f, dt);
 
-    // base
     dl->AddRectFilled(ImVec2(wp.x, wp.y), ImVec2(wp.x+W, wp.y+H), colA(IM_COL32(14,14,16,255), alpha), 24.f);
     dl->AddRect(ImVec2(wp.x, wp.y), ImVec2(wp.x+W, wp.y+H), colA(IM_COL32(34,34,37,255), alpha), 24.f, 0, 1.f);
 
@@ -1089,15 +1099,14 @@ int main() {
     sd.SampleDesc.Count = 1;
     sd.Windowed = TRUE;
     sd.SwapEffect = DXGI_SWAP_EFFECT_DISCARD;
-    D3D11CreateDeviceAndSwapChain(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, 0,
-        nullptr, 0, D3D11_SDK_VERSION, &sd, &sc, &dev, nullptr, &ctx);
+    if (FAILED(D3D11CreateDeviceAndSwapChain(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, 0,
+        nullptr, 0, D3D11_SDK_VERSION, &sd, &sc, &dev, nullptr, &ctx))) return 1;
 
     ID3D11RenderTargetView* rtv = nullptr;
     {
-        ID3D11Texture2D* bb2;
+        ID3D11Texture2D* bb2 = nullptr;
         sc->GetBuffer(0, __uuidof(ID3D11Texture2D), (void**)&bb2);
-        dev->CreateRenderTargetView(bb2, nullptr, &rtv);
-        bb2->Release();
+        if (bb2) { dev->CreateRenderTargetView(bb2, nullptr, &rtv); bb2->Release(); }
     }
 
     IMGUI_CHECKVERSION();
