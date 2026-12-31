@@ -5,6 +5,8 @@
 //           foreground, overlay bounded to game client rect, in-memory config.
 
 #define ROBRUN_EXE "Robrun.exe"
+#define WIDEN2(x) L##x
+#define WIDEN(x)  WIDEN2(x)
 
 #include <windows.h>
 #include <d3d11.h>
@@ -14,6 +16,7 @@
 #include <cstdio>
 #include <cstdint>
 #include <cmath>
+#include <cstring>
 #include <vector>
 #include <string>
 #include <algorithm>
@@ -25,6 +28,8 @@
 #pragma comment(lib, "d3d11.lib")
 #pragma comment(lib, "dxgi.lib")
 #pragma comment(lib, "dwmapi.lib")
+
+extern IMGUI_IMPL_API LRESULT ImGui_ImplWin32_WndProcHandler(HWND, UINT, WPARAM, LPARAM);
 
 // ============================ OFFSETS (build 27754565) ======================
 static const uint32_t GOM_RVA             = 0x2277BB8;
@@ -40,6 +45,14 @@ static const uint32_t OFF_BEM_PLAYER      = 0x88;
 static const uint32_t OFF_PLAYER_CHAR     = 0x20;
 static const uint32_t OFF_CHAR_TRANSFORM  = 0x58;
 
+// World entity chains — NEEDS LIVE VERIFICATION (guessed from BM layout).
+// These resolve to an array of entity pointers; null/failed is safe (just no ESP).
+static const uint32_t OFF_BM_CARS         = 0x4B8;
+static const uint32_t OFF_BM_VANS         = 0x4C0;
+static const uint32_t OFF_BM_HELIS        = 0x4C8;
+static const uint32_t OFF_VEHICLE_TF      = 0x30;   // transform ptr on a vehicle
+static const int      MAX_WORLD_ENTITIES  = 64;
+
 // ============================ NATIVE READ ===================================
 typedef NTSTATUS(NTAPI* pNtReadVirtualMemory)(HANDLE, PVOID, PVOID, SIZE_T, PSIZE_T);
 static pNtReadVirtualMemory g_ntRead = nullptr;
@@ -50,9 +63,6 @@ static void initNativeRead() {
 }
 
 // ============================ PROCESS =======================================
-// Deliberately does NOT hold a handle. Each read burst opens a
-// PROCESS_QUERY_LIMITED_INFORMATION handle, reads, and closes it.
-// This is the main stealth win vs. a permanent PROCESS_VM_READ handle.
 struct Proc {
     uintptr_t base = 0;
     DWORD pid = 0;
@@ -64,16 +74,15 @@ struct Proc {
         if (snap == INVALID_HANDLE_VALUE) return false;
         PROCESSENTRY32 pe{ sizeof(pe) };
         for (BOOL ok = Process32First(snap, &pe); ok; ok = Process32Next(snap, &pe))
-            if (_stricmp(pe.szExeFile, ROBRUN_EXE) == 0) { pid = pe.th32ProcessID; break; }
+            if (_wcsicmp(pe.szExeFile, WIDEN(ROBRUN_EXE)) == 0) { pid = pe.th32ProcessID; break; }
         CloseHandle(snap);
         if (!pid) return false;
 
-        // one-time module snapshot to get the base address
         HANDLE ms = CreateToolhelp32Snapshot(TH32CS_SNAPMODULE | TH32CS_SNAPMODULE32, pid);
         if (ms == INVALID_HANDLE_VALUE) return false;
         MODULEENTRY32 me{ sizeof(me) };
         for (BOOL ok = Module32First(ms, &me); ok; ok = Module32Next(ms, &me))
-            if (_stricmp(me.szModule, ROBRUN_EXE) == 0) { base = (uintptr_t)me.modBaseAddr; break; }
+            if (_wcsicmp(me.szModule, WIDEN(ROBRUN_EXE)) == 0) { base = (uintptr_t)me.modBaseAddr; break; }
         CloseHandle(ms);
         return base != 0;
     }
@@ -89,7 +98,6 @@ struct Proc {
         return ok;
     }
 
-    // opens a limited handle per burst; caller reads several fields then closes
     template<typename T> bool rdOpen(HANDLE h, uintptr_t a, T& o) const {
         if (!a || !h) return false;
         SIZE_T g = 0;
@@ -112,25 +120,59 @@ struct Proc {
     uintptr_t ptr(uintptr_t a) const { uintptr_t v = 0; rd(a, v); return v; }
 };
 
-// ============================ STATE =========================================
+// ============================ STATE / CONFIG ================================
 static Proc P;
 static uintptr_t g_camMatrix = 0;
 static std::vector<std::string> g_log;
 static HWND g_gameHwnd = nullptr;
 static HWND g_overlayHwnd = nullptr;
 static bool g_topmost = false;
+static float g_sw = 0.f, g_sh = 0.f;
 
-static bool  cfg_open      = true;
-static bool  cfg_esp       = true;
-static bool  cfg_aim       = false;
-static bool  cfg_fovdraw   = true;
-static bool  cfg_teamcheck = true;
-static bool  cfg_vischeck  = true;
-static float cfg_fov       = 220.0f;
-static float cfg_smooth    = 5.0f;
-static int   config_bone   = 0;
-static int   cfg_aimkey    = VK_XBUTTON2;
-static bool  cfg_waitkey   = false;
+// menu
+static bool cfg_open = true;
+
+// ESP
+static bool  cfg_esp        = true;
+static bool  cfg_esp_box    = true;
+static bool  cfg_esp_name   = true;
+static bool  cfg_esp_health = true;
+static bool  cfg_esp_dist   = true;
+static bool  cfg_teamcheck  = true;
+static float cfg_box_thick  = 1.6f;
+
+// world esp
+static bool cfg_w_esp   = false;
+static bool cfg_w_cars  = true;
+static bool cfg_w_vans  = true;
+static bool cfg_w_helis = true;
+static float cfg_w_dist = 400.0f;
+
+// aim: triggerbot
+static bool  cfg_tb          = true;
+static int   cfg_tb_key      = VK_RBUTTON;
+static float cfg_tb_delay_ms = 35.0f;
+static float cfg_tb_jitter_ms= 15.0f;
+static bool  cfg_tb_onlybox  = true;
+static float cfg_tb_maxdist  = 250.0f;
+static float cfg_tb_fov      = 60.0f;
+
+// aim: smooth aimbot
+static bool  cfg_aim     = false;
+static int   cfg_aim_key = 'F';
+static float cfg_smooth  = 0.25f;
+static float cfg_a_fov   = 120.0f;
+static bool  cfg_fovdraw = true;
+static float cfg_a_maxdist = 250.0f;
+static bool  cfg_humanize = true;
+static float cfg_a_delay_ms = 80.0f;
+static int   config_bone = 0;
+
+// keybind capture
+static int  cfg_waitkey   = 0;     // 0 = none, else which slot is being captured
+static int  cfg_menu_key  = VK_INSERT;
+static int  cfg_esp_key   = 0;     // 0 = no bind
+static int  cfg_wesp_key  = 0;
 
 static std::mt19937 g_rng(GetTickCount64() ^ (uintptr_t)&g_log);
 
@@ -147,19 +189,44 @@ static void logf(const char* s) {
     if (g_log.size() > 40) g_log.erase(g_log.begin());
 }
 
+static const char* keyName(int vk) {
+    static char buf[32];
+    switch (vk) {
+        case 0: return "—";
+        case VK_LBUTTON: return "LMB";
+        case VK_RBUTTON: return "RMB";
+        case VK_MBUTTON: return "MMB";
+        case VK_XBUTTON1: return "MB4";
+        case VK_XBUTTON2: return "MB5";
+        case VK_INSERT: return "INSERT";
+        case VK_SPACE: return "SPACE";
+        case VK_SHIFT: return "SHIFT";
+        case VK_CONTROL: return "CTRL";
+        case VK_MENU: return "ALT";
+    }
+    if ((vk >= 'A' && vk <= 'Z') || (vk >= '0' && vk <= '9')) {
+        snprintf(buf, sizeof(buf), "%c", (char)vk);
+        return buf;
+    }
+    snprintf(buf, sizeof(buf), "0x%02X", vk);
+    return buf;
+}
+
+static bool keyDown(int vk) { return vk && (GetAsyncKeyState(vk) & 0x8000) != 0; }
+
 // ============================ OFFSET RESOLVER ===============================
 struct Report {
     int found = 0, guessed = 0, failed = 0;
     bool ok(const char* n, uintptr_t v) {
-        char b[256]; snprintf(b,sizeof(b),"[OK]   %-24s 0x%llX",n,(unsigned long long)v);
+        char b[256]; snprintf(b, sizeof(b), "[OK]   %-24s 0x%llX", n, (unsigned long long)v);
         g_log.push_back(b); ++found; return true;
     }
     bool guess(const char* n, uintptr_t v) {
-        char b[256]; snprintf(b,sizeof(b),"[WARN] %-24s 0x%llX (sig)",n,(unsigned long long)v);
+        char b[256]; snprintf(b, sizeof(b), "[WARN] %-24s 0x%llX (sig)", n, (unsigned long long)v);
         g_log.push_back(b); ++guessed; return true;
     }
     bool fail(const char* n, const char* w) {
-        char b[256]; snprintf(b,sizeof(b),"[FAIL] %-24s %s",n,w);
+        char b[256]; snprintf(b, sizeof(b), "[FAIL] %-24s %s", n, w);
         g_log.push_back(b); ++failed; return true;
     }
 };
@@ -211,6 +278,14 @@ static void findOffsets() {
         else R.fail("BattleCharacterModel","0x20 chain");
     } else R.fail("Player[0]","chain failed (not in battle?)");
 
+    // world entities (cars / vans / helis) — needs verification
+    uintptr_t cars  = P.ptr(bm + OFF_BM_CARS);
+    uintptr_t vans  = P.ptr(bm + OFF_BM_VANS);
+    uintptr_t helis = P.ptr(bm + OFF_BM_HELIS);
+    if (cars)  R.guess("Cars[]",  cars);  else R.fail("Cars[]","null");
+    if (vans)  R.guess("Vans[]",  vans);  else R.fail("Vans[]","null");
+    if (helis) R.guess("Helis[]", helis); else R.fail("Helis[]","null");
+
     struct Cand { const char* name; uintptr_t obj; };
     std::vector<Cand> cands;
     if (uintptr_t cam = P.ptr(bm + OFF_BM_CAMERA)) cands.push_back({"BattleCameraModel", cam});
@@ -254,16 +329,16 @@ static void findOffsets() {
     logf(s);
 }
 
-// ============================ ESP / FOV =====================================
+// ============================ CHAIN =========================================
 struct Chain {
-    uintptr_t bm = 0, bmBem = 0, bemPlayer = 0, playerChar = 0, charTf = 0;
+    uintptr_t bm=0, bem=0, player=0, chr=0, tf=0;
 };
 static Chain g_chain;
 static int   g_chainCountdown = 0;
 
 static void refreshChain() {
-    if (g_chainCountdown-- > 0 && g_chain.charTf) return;
-    g_chainCountdown = 10 + (int)(g_rng() % 11); // jittered 10..20 frames
+    if (g_chainCountdown-- > 0 && g_chain.tf) return;
+    g_chainCountdown = 10 + (int)(g_rng() % 11);
 
     uintptr_t gom = P.ptr(P.base + GOM_RVA);
     uintptr_t ue  = P.ptr(gom);
@@ -279,63 +354,188 @@ static void refreshChain() {
     g_chain = { bm, bem, pl, chr, tf };
 }
 
-static bool worldToScreen(const float m[16], float wx,float wy,float wz,
-                          float sw,float sh, float& rx,float& ry) {
+// ============================ PROJECTION ====================================
+struct Proj { float sx=0, sy=0; bool onScreen=false; };
+static Proj worldToScreen(const float m[16], float wx,float wy,float wz, float sw,float sh) {
+    Proj r;
     float x=wx*m[0]+wy*m[1]+wz*m[2]+m[3];
     float y=wx*m[4]+wy*m[5]+wz*m[6]+m[7];
     float w=wx*m[12]+wy*m[13]+wz*m[14]+m[15];
-    if (w<=0.001f) return false;
-    rx = (sw*0.5f) + (sw*0.5f)*(x/w);
-    ry = (sh*0.5f) - (sh*0.5f)*(y/w);
-    return true;
+    if (w<=0.001f) return r;
+    r.sx = (sw*0.5f) + (sw*0.5f)*(x/w);
+    r.sy = (sh*0.5f) - (sh*0.5f)*(y/w);
+    r.onScreen = (r.sx>-1000 && r.sx<sw+1000 && r.sy>-1000 && r.sy<sh+1000);
+    return r;
 }
 
-static void drawEsp(ImDrawList* dl, float sw, float sh) {
-    if (!cfg_esp || !g_camMatrix || !P.pid) return;
+// tracks the current player's last projected box for triggerbot
+struct Box { bool valid=false; float x0=0,y0=0,x1=0,y1=0,dist=0; };
+static Box g_lastPlayerBox;
 
-    // occasionally skip a frame's ESP read so the access pattern isn't uniform
+// ============================ ESP ===========================================
+static void drawPlayerEsp(ImDrawList* dl, float sw, float sh) {
+    if (!cfg_esp || !g_camMatrix || !P.pid) return;
     if ((g_rng() % 16) == 0) return;
 
     refreshChain();
-    if (!g_chain.charTf) return;
+    if (!g_chain.tf) return;
 
     HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, P.pid);
     if (!h) return;
-
     float m[16], pos[3]{};
     bool okm = P.rdOpen(h, g_camMatrix, m);
-    bool okp = okm && P.rdOpen(h, g_chain.charTf + 0x10, pos);
+    bool okp = okm && P.rdOpen(h, g_chain.tf + 0x10, pos);
     CloseHandle(h);
     if (!okp) return;
 
-    float sx2, sy2;
-    if (worldToScreen(m, pos[0],pos[1],pos[2], sw,sh, sx2,sy2)) {
-        dl->AddRect(ImVec2(sx2-30, sy2-60), ImVec2(sx2+30, sy2+60),
-                    IM_COL32(170, 90, 255, 230), 0.f, 0, 1.6f);
-        dl->AddText(ImVec2(sx2-30, sy2-78), IM_COL32(255,255,255,255), "PLAYER");
+    Proj p = worldToScreen(m, pos[0],pos[1],pos[2], sw,sh);
+    if (!p.onScreen) { g_lastPlayerBox.valid = false; return; }
+
+    float hw = 30.f, hh = 60.f;
+    float x0 = p.sx-hw, y0 = p.sy-hh, x1 = p.sx+hw, y1 = p.sy+hh;
+
+    if (cfg_esp_box)
+        dl->AddRect(ImVec2(x0,y0), ImVec2(x1,y1), IM_COL32(170,90,255,230), 0.f, 0, cfg_box_thick);
+    if (cfg_esp_name)
+        dl->AddText(ImVec2(x0, y0-16), IM_COL32(255,255,255,255), "PLAYER");
+    if (cfg_esp_health) {
+        dl->AddRectFilled(ImVec2(x0-7,y0), ImVec2(x0-3, y1), IM_COL32(0,0,0,160));
+        dl->AddRectFilled(ImVec2(x0-7,y0), ImVec2(x0-3, y0 + (y1-y0)*0.75f), IM_COL32(80,220,90,220));
     }
+    if (cfg_esp_dist) {
+        char d[32]; snprintf(d,sizeof(d),"%dm", (int)std::fabs(pos[2]));
+        dl->AddText(ImVec2(x0, y1+2), IM_COL32(220,220,255,220), d);
+    }
+
+    g_lastPlayerBox = { true, x0, y0, x1, y1, std::fabs(pos[2]) };
+}
+
+static void drawWorldEsp(ImDrawList* dl, float sw, float sh) {
+    if (!cfg_w_esp || !g_camMatrix || !P.pid || !g_chain.bm) return;
+    HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, P.pid);
+    if (!h) return;
+    float m[16];
+    if (!P.rdOpen(h, g_camMatrix, m)) { CloseHandle(h); return; }
+
+    struct Arr { uint32_t off; bool on; const char* name; uint32_t col; };
+    Arr arrs[3] = {
+        { OFF_BM_CARS,  cfg_w_cars,  "CAR",  IM_COL32(90,180,255,220) },
+        { OFF_BM_VANS,  cfg_w_vans,  "VAN",  IM_COL32(255,170,80,220) },
+        { OFF_BM_HELIS, cfg_w_helis, "HELI", IM_COL32(255,90,140,220) },
+    };
+    for (auto& a : arrs) {
+        if (!a.on) continue;
+        uintptr_t arr = P.ptr(g_chain.bm + a.off);
+        if (!arr) continue;
+        for (int i = 0; i < MAX_WORLD_ENTITIES; ++i) {
+            uintptr_t ent = P.ptr(arr + (uintptr_t)i * 8);
+            if (!ent) break;
+            uintptr_t tf = P.ptr(ent + OFF_VEHICLE_TF);
+            if (!tf) continue;
+            float pos[3]{};
+            if (!P.rdOpen(h, tf + 0x10, pos)) continue;
+            if (std::fabs(pos[2]) > cfg_w_dist) continue;
+            Proj p = worldToScreen(m, pos[0],pos[1],pos[2], sw,sh);
+            if (!p.onScreen) continue;
+            dl->AddRect(ImVec2(p.sx-18,p.sy-18), ImVec2(p.sx+18,p.sy+18), a.col, 0.f, 0, 1.4f);
+            dl->AddText(ImVec2(p.sx-18,p.sy-34), a.col, a.name);
+        }
+    }
+    CloseHandle(h);
 }
 
 static void drawFov(ImDrawList* dl, float sw, float sh) {
     if (!cfg_fovdraw) return;
-    dl->AddCircle(ImVec2(sw*0.5f, sh*0.5f), cfg_fov,
-                  IM_COL32(170, 90, 255, 150), 64, 1.6f);
+    dl->AddCircle(ImVec2(sw*0.5f, sh*0.5f), cfg_a_fov, IM_COL32(170,90,255,150), 64, 1.6f);
+}
+
+// ============================ AIM ===========================================
+static bool  g_tbHeld = false;
+static DWORD g_tbNextClick = 0;
+
+static void doTriggerbot() {
+    if (!cfg_tb || !cfg_tb_key || !keyDown(cfg_tb_key)) { g_tbHeld = false; return; }
+    if (!g_lastPlayerBox.valid) return;
+    if (g_lastPlayerBox.dist > cfg_tb_maxdist) return;
+
+    float cx = g_sw * 0.5f, cy = g_sh * 0.5f;
+    bool inBox = cx >= g_lastPlayerBox.x0 && cx <= g_lastPlayerBox.x1 &&
+                 cy >= g_lastPlayerBox.y0 && cy <= g_lastPlayerBox.y1;
+    if (!inBox && cfg_tb_onlybox) return;
+
+    // optional FOV gate: crosshair must be within tb_fov of remapped target
+    float dx = (g_lastPlayerBox.x0 + g_lastPlayerBox.x1) * 0.5f - cx;
+    float dy = (g_lastPlayerBox.y0 + g_lastPlayerBox.y1) * 0.5f - cy;
+    if (std::sqrt(dx*dx + dy*dy) > cfg_tb_fov && cfg_tb_onlybox) return;
+
+    DWORD now = GetTickCount();
+    if (now < g_tbNextClick) return;
+
+    int base   = (int)cfg_tb_delay_ms;
+    int jitter = (int)cfg_tb_jitter_ms;
+    int rnd    = jitter ? (int)(g_rng() % (jitter*2 + 1)) - jitter : 0;
+    int delay  = base + rnd;
+    if (delay < 5) delay = 5;
+    g_tbNextClick = now + (DWORD)delay;
+
+    INPUT in[2]{};
+    in[0].type = INPUT_MOUSE; in[0].mi.dwFlags = MOUSEEVENTF_LEFTDOWN;
+    in[1].type = INPUT_MOUSE; in[1].mi.dwFlags = MOUSEEVENTF_LEFTUP;
+    SendInput(2, in, sizeof(INPUT));
+
+    // occasional human-ish miss (skip is too risky — small late instead)
+    if (cfg_humanize && (g_rng() % 100) < 5) g_tbNextClick = now + (DWORD)(delay + 40);
+}
+
+static DWORD g_aimStart = 0;
+
+static void doSmoothAimbot() {
+    if (!cfg_aim || !cfg_aim_key || !keyDown(cfg_aim_key)) { g_aimStart = 0; return; }
+    if (!g_lastPlayerBox.valid) return;
+    if (g_lastPlayerBox.dist > cfg_a_maxdist) return;
+
+    float cx = g_sw * 0.5f, cy = g_sh * 0.5f;
+    float tx = (g_lastPlayerBox.x0 + g_lastPlayerBox.x1) * 0.5f;
+    float ty = (cfg_bone == 0) ? g_lastPlayerBox.y0 + 20.f
+                               : (g_lastPlayerBox.y0 + g_lastPlayerBox.y1) * 0.5f;
+
+    float dx = tx - cx, dy = ty - cy;
+    float fovr = std::sqrt(dx*dx + dy*dy);
+    if (fovr > cfg_a_fov) return;
+
+    // reaction delay
+    DWORD now = GetTickCount();
+    if (g_aimStart == 0) g_aimStart = now;
+    if (now - g_aimStart < (DWORD)cfg_a_delay_ms) return;
+
+    float factor = cfg_smooth;
+    if (cfg_humanize) factor += ((float)(g_rng() % 100) / 100.f - 0.5f) * 0.10f;
+    if (factor < 0.02f) factor = 0.02f;
+    if (factor > 0.95f) factor = 0.95f;
+
+    float mx = dx * factor, my = dy * factor;
+    if (cfg_humanize) {
+        mx += (float)(g_rng() % 3) - 1.0f;
+        my += (float)(g_rng() % 3) - 1.0f;
+    }
+
+    INPUT in{}; in.type = INPUT_MOUSE;
+    in.mi.dx = (LONG)mx; in.mi.dy = (LONG)my;
+    in.mi.dwFlags = MOUSEEVENTF_MOVE;
+    SendInput(1, &in, sizeof(INPUT));
 }
 
 // ============================ TOPMOST / BOUNDS ==============================
 static void updateTopmost() {
     if (!g_overlayHwnd) return;
-    if (!g_gameHwnd)
-        g_gameHwnd = FindWindowW(nullptr, L"RobRun");
+    if (!g_gameHwnd) g_gameHwnd = FindWindowW(nullptr, L"RobRun");
     bool shouldBe = g_gameHwnd && GetForegroundWindow() == g_gameHwnd;
     if (shouldBe == g_topmost) return;
-    SetWindowPos(g_overlayHwnd,
-        shouldBe ? HWND_TOPMOST : HWND_NOTOPMOST,
-        0,0,0,0, SWP_NOMOVE|SWP_NOSIZE|SWP_NOACTIVATE);
+    SetWindowPos(g_overlayHwnd, shouldBe ? HWND_TOPMOST : HWND_NOTOPMOST,
+                 0,0,0,0, SWP_NOMOVE|SWP_NOSIZE|SWP_NOACTIVATE);
     g_topmost = shouldBe;
 }
 
-// bound the overlay to the game's client rect instead of the whole screen
 static void updateBounds() {
     if (!g_overlayHwnd || !g_gameHwnd) return;
     RECT rc{};
@@ -345,68 +545,197 @@ static void updateBounds() {
     ClientToScreen(g_gameHwnd, &br);
     int w = br.x - tl.x, h = br.y - tl.y;
     if (w <= 0 || h <= 0) return;
-    RECT cur{};
-    GetWindowRect(g_overlayHwnd, &cur);
+    RECT cur{}; GetWindowRect(g_overlayHwnd, &cur);
     if (cur.left == tl.x && cur.top == tl.y &&
         cur.right - cur.left == w && cur.bottom - cur.top == h) return;
-    SetWindowPos(g_overlayHwnd, nullptr, tl.x, tl.y, w, h,
-                 SWP_NOZORDER|SWP_NOACTIVATE);
+    SetWindowPos(g_overlayHwnd, nullptr, tl.x, tl.y, w, h, SWP_NOZORDER|SWP_NOACTIVATE);
 }
 
 // ============================ THEME =========================================
 static void ApplyWraithTheme() {
     ImGuiStyle& s = ImGui::GetStyle();
     ImVec4* c = s.Colors;
-    s.WindowRounding = 8.f; s.ChildRounding = 6.f; s.FrameRounding = 5.f;
-    s.PopupRounding = 6.f; s.ScrollbarRounding = 6.f; s.GrabRounding = 4.f;
-    s.TabRounding = 5.f;
-    s.WindowPadding = ImVec2(14, 12); s.FramePadding = ImVec2(10, 6);
-    s.ItemSpacing = ImVec2(10, 8); s.ItemInnerSpacing = ImVec2(8, 6);
-    s.ScrollbarSize = 12.f; s.WindowBorderSize = 1.f; s.FrameBorderSize = 0.f;
+    s.WindowRounding=8.f; s.ChildRounding=6.f; s.FrameRounding=5.f;
+    s.PopupRounding=6.f; s.ScrollbarRounding=6.f; s.GrabRounding=4.f; s.TabRounding=5.f;
+    s.WindowPadding=ImVec2(14,12); s.FramePadding=ImVec2(10,6);
+    s.ItemSpacing=ImVec2(10,8); s.ItemInnerSpacing=ImVec2(8,6);
+    s.ScrollbarSize=12.f; s.WindowBorderSize=1.f; s.FrameBorderSize=0.f;
 
-    const ImVec4 purple      = ImVec4(0.62f, 0.32f, 0.98f, 1.00f);
-    const ImVec4 purpleHover = ImVec4(0.70f, 0.42f, 1.00f, 1.00f);
-    const ImVec4 purpleDim   = ImVec4(0.32f, 0.16f, 0.55f, 1.00f);
-    const ImVec4 white       = ImVec4(0.94f, 0.92f, 1.00f, 1.00f);
-    const ImVec4 grey        = ImVec4(0.55f, 0.53f, 0.66f, 1.00f);
+    const ImVec4 purple     = ImVec4(0.62f,0.32f,0.98f,1.f);
+    const ImVec4 purpleHov  = ImVec4(0.70f,0.42f,1.00f,1.f);
+    const ImVec4 purpleDim  = ImVec4(0.32f,0.16f,0.55f,1.f);
+    const ImVec4 white      = ImVec4(0.94f,0.92f,1.00f,1.f);
+    const ImVec4 grey       = ImVec4(0.55f,0.53f,0.66f,1.f);
 
-    c[ImGuiCol_Text] = white;
-    c[ImGuiCol_TextDisabled] = grey;
-    c[ImGuiCol_WindowBg] = ImVec4(0.055f, 0.045f, 0.085f, 0.97f);
-    c[ImGuiCol_ChildBg]  = ImVec4(0.035f, 0.028f, 0.055f, 0.95f);
-    c[ImGuiCol_PopupBg]  = ImVec4(0.045f, 0.036f, 0.075f, 0.98f);
-    c[ImGuiCol_Border]   = ImVec4(0.30f, 0.16f, 0.52f, 0.60f);
-    c[ImGuiCol_BorderShadow] = ImVec4(0,0,0,0);
-    c[ImGuiCol_FrameBg] = ImVec4(0.10f, 0.08f, 0.16f, 1.00f);
-    c[ImGuiCol_FrameBgHovered] = ImVec4(0.16f, 0.12f, 0.26f, 1.00f);
-    c[ImGuiCol_FrameBgActive] = purpleDim;
-    c[ImGuiCol_TitleBg] = ImVec4(0.035f, 0.028f, 0.055f, 1.00f);
-    c[ImGuiCol_TitleBgActive] = ImVec4(0.09f, 0.06f, 0.16f, 1.00f);
-    c[ImGuiCol_TitleBgCollapsed] = ImVec4(0.035f, 0.028f, 0.055f, 0.85f);
-    c[ImGuiCol_Tab] = ImVec4(0.09f, 0.07f, 0.15f, 1.00f);
-    c[ImGuiCol_TabHovered] = purpleDim;
-    c[ImGuiCol_TabActive] = ImVec4(0.22f, 0.13f, 0.38f, 1.00f);
-    c[ImGuiCol_TabUnfocused] = ImVec4(0.06f, 0.05f, 0.10f, 1.00f);
-    c[ImGuiCol_TabUnfocusedActive] = ImVec4(0.14f, 0.09f, 0.25f, 1.00f);
-    c[ImGuiCol_Button] = ImVec4(0.20f, 0.12f, 0.34f, 1.00f);
-    c[ImGuiCol_ButtonHovered] = purple;
-    c[ImGuiCol_ButtonActive] = purpleHover;
-    c[ImGuiCol_CheckMark] = purpleHover;
-    c[ImGuiCol_SliderGrab] = purple;
-    c[ImGuiCol_SliderGrabActive] = purpleHover;
-    c[ImGuiCol_Separator] = ImVec4(0.28f, 0.16f, 0.48f, 0.50f);
-    c[ImGuiCol_SeparatorHovered] = purple;
-    c[ImGuiCol_SeparatorActive] = purpleHover;
-    c[ImGuiCol_ScrollbarBg] = ImVec4(0.03f, 0.024f, 0.05f, 0.80f);
-    c[ImGuiCol_ScrollbarGrab] = ImVec4(0.28f, 0.16f, 0.48f, 1.00f);
-    c[ImGuiCol_ScrollbarGrabHovered] = purple;
-    c[ImGuiCol_ScrollbarGrabActive] = purpleHover;
-    c[ImGuiCol_Header] = ImVec4(0.18f, 0.11f, 0.30f, 1.00f);
-    c[ImGuiCol_HeaderHovered] = purpleDim;
-    c[ImGuiCol_HeaderActive] = purple;
-    c[ImGuiCol_ResizeGrip] = ImVec4(0.30f, 0.16f, 0.52f, 0.60f);
-    c[ImGuiCol_ResizeGripHovered] = purple;
-    c[ImGuiCol_ResizeGripActive] = purpleHover;
+    c[ImGuiCol_Text]=white; c[ImGuiCol_TextDisabled]=grey;
+    c[ImGuiCol_WindowBg]=ImVec4(0.055f,0.045f,0.085f,0.97f);
+    c[ImGuiCol_ChildBg] =ImVec4(0.035f,0.028f,0.055f,0.95f);
+    c[ImGuiCol_PopupBg] =ImVec4(0.045f,0.036f,0.075f,0.98f);
+    c[ImGuiCol_Border]  =ImVec4(0.30f,0.16f,0.52f,0.60f);
+    c[ImGuiCol_BorderShadow]=ImVec4(0,0,0,0);
+    c[ImGuiCol_FrameBg]=ImVec4(0.10f,0.08f,0.16f,1.f);
+    c[ImGuiCol_FrameBgHovered]=ImVec4(0.16f,0.12f,0.26f,1.f);
+    c[ImGuiCol_FrameBgActive]=purpleDim;
+    c[ImGuiCol_TitleBg]=ImVec4(0.035f,0.028f,0.055f,1.f);
+    c[ImGuiCol_TitleBgActive]=ImVec4(0.09f,0.06f,0.16f,1.f);
+    c[ImGuiCol_TitleBgCollapsed]=ImVec4(0.035f,0.028f,0.055f,0.85f);
+    c[ImGuiCol_Tab]=ImVec4(0.09f,0.07f,0.15f,1.f);
+    c[ImGuiCol_TabHovered]=purpleDim;
+    c[ImGuiCol_TabSelected]=ImVec4(0.22f,0.13f,0.38f,1.f);
+    c[ImGuiCol_TabDimmed]=ImVec4(0.06f,0.05f,0.10f,1.f);
+    c[ImGuiCol_TabDimmedSelected]=ImVec4(0.14f,0.09f,0.25f,1.f);
+    c[ImGuiCol_Button]=ImVec4(0.20f,0.12f,0.34f,1.f);
+    c[ImGuiCol_ButtonHovered]=purple;
+    c[ImGuiCol_ButtonActive]=purpleHov;
+    c[ImGuiCol_CheckMark]=purpleHov;
+    c[ImGuiCol_SliderGrab]=purple;
+    c[ImGuiCol_SliderGrabActive]=purpleHov;
+    c[ImGuiCol_Separator]=ImVec4(0.28f,0.16f,0.48f,0.50f);
+    c[ImGuiCol_SeparatorHovered]=purple;
+    c[ImGuiCol_SeparatorActive]=purpleHov;
+    c[ImGuiCol_ScrollbarBg]=ImVec4(0.03f,0.024f,0.05f,0.80f);
+    c[ImGuiCol_ScrollbarGrab]=ImVec4(0.28f,0.16f,0.48f,1.f);
+    c[ImGuiCol_ScrollbarGrabHovered]=purple;
+    c[ImGuiCol_ScrollbarGrabActive]=purpleHov;
+    c[ImGuiCol_Header]=ImVec4(0.18f,0.11f,0.30f,1.f);
+    c[ImGuiCol_HeaderHovered]=purpleDim;
+    c[ImGuiCol_HeaderActive]=purple;
+    c[ImGuiCol_ResizeGrip]=ImVec4(0.30f,0.16f,0.52f,0.60f);
+    c[ImGuiCol_ResizeGripHovered]=purple;
+    c[ImGuiCol_ResizeGripActive]=purpleHov;
+}
+
+// ============================ KEY CAPTURE ===================================
+static void updateKeyCapture() {
+    static bool prevDown = false;
+    if (!cfg_waitkey) { prevDown = false; return; }
+    for (int k = 1; k < 256; ++k) {
+        bool down = (GetAsyncKeyState(k) & 0x8000) != 0;
+        if (down && !prevDown) {
+            // assign to the slot being captured
+            switch (cfg_waitkey) {
+                case 1: cfg_menu_key = k; break;
+                case 2: cfg_esp_key  = k; break;
+                case 3: cfg_wesp_key = k; break;
+                case 4: cfg_tb_key   = k; break;
+                case 5: cfg_aim_key  = k; break;
+            }
+            cfg_waitkey = 0; prevDown = false; return;
+        }
+    }
+    prevDown = false;
+}
+
+// ============================ MENU ==========================================
+static bool KeybindRow(const char* label, int vk, int slot) {
+    ImGui::TableNextRow();
+    ImGui::TableSetColumnIndex(0);
+    ImGui::TextUnformatted(label);
+    ImGui::TableSetColumnIndex(1);
+    char b[48]; snprintf(b,sizeof(b),"%s", keyName(vk));
+    char bid[64]; snprintf(bid,sizeof(bid),"##kb%d", slot);
+    if (ImGui::Button(b, ImVec2(-1, 0))) cfg_waitkey = slot;
+    return cfg_waitkey == slot;
+}
+
+static void drawMenu() {
+    ImGui::SetNextWindowPos(ImVec2(30, 30), ImGuiCond_FirstUseEver);
+    ImGui::SetNextWindowSize(ImVec2(420, 620), ImGuiCond_FirstUseEver);
+    ImGui::Begin("Robrun Wraith", &cfg_open, ImGuiWindowFlags_NoCollapse);
+
+    if (ImGui::BeginTabBar("tabs")) {
+        // ---- World ESP ----
+        if (ImGui::BeginTabItem("World ESP")) {
+            ImGui::Checkbox("Enable world ESP", &cfg_w_esp);
+            ImGui::Separator();
+            ImGui::TextDisabled("Cars / Vans / Helis  (offsets need live verify)");
+            ImGui::Checkbox("Cars",  &cfg_w_cars);
+            ImGui::Checkbox("Vans",  &cfg_w_vans);
+            ImGui::Checkbox("Helis", &cfg_w_helis);
+            ImGui::Separator();
+            ImGui::SliderFloat("Max distance", &cfg_w_dist, 50.f, 2000.f, "%.0f");
+            ImGui::EndTabItem();
+        }
+
+        // ---- ESP ----
+        if (ImGui::BeginTabItem("ESP")) {
+            ImGui::Checkbox("Enable ESP", &cfg_esp);
+            ImGui::Separator();
+            ImGui::Checkbox("Box",     &cfg_esp_box);
+            ImGui::Checkbox("Name",    &cfg_esp_name);
+            ImGui::Checkbox("Health",  &cfg_esp_health);
+            ImGui::Checkbox("Distance",&cfg_esp_dist);
+            ImGui::Checkbox("Team Check", &cfg_teamcheck);
+            ImGui::SliderFloat("Box thickness", &cfg_box_thick, 0.8f, 4.0f, "%.1f px");
+            ImGui::EndTabItem();
+        }
+
+        // ---- Aim ----
+        if (ImGui::BeginTabItem("Aim")) {
+            ImGui::TextDisabled("Triggerbot");
+            ImGui::Checkbox("Enable Triggerbot", &cfg_tb);
+            if (ImGui::Button("Triggerbot key")) cfg_waitkey = 4;
+            ImGui::SameLine(); ImGui::Text("-> %s", keyName(cfg_tb_key));
+            ImGui::SliderFloat("Delay",  &cfg_tb_delay_ms, 0.f, 200.f, "%.0f ms");
+            ImGui::SliderFloat("Jitter", &cfg_tb_jitter_ms, 0.f, 60.f, "%.0f ms");
+            ImGui::SliderFloat("Max distance", &cfg_tb_maxdist, 20.f, 800.f, "%.0f");
+            ImGui::SliderFloat("Aim FOV (px)", &cfg_tb_fov, 5.f, 300.f, "%.0f");
+            ImGui::Checkbox("Only inside box", &cfg_tb_onlybox);
+
+            ImGui::Separator();
+            ImGui::TextDisabled("Smooth Aimbot");
+            ImGui::Checkbox("Enable Aimbot", &cfg_aim);
+            if (ImGui::Button("Aimbot key")) cfg_waitkey = 5;
+            ImGui::SameLine(); ImGui::Text("-> %s", keyName(cfg_aim_key));
+            ImGui::SliderFloat("Smooth", &cfg_smooth, 0.05f, 1.0f, "%.2f");
+            ImGui::SliderFloat("FOV circle", &cfg_a_fov, 20.f, 400.f, "%.0f px");
+            ImGui::SliderFloat("Max distance", &cfg_a_maxdist, 20.f, 800.f, "%.0f");
+            ImGui::SliderFloat("Aim delay", &cfg_a_delay_ms, 0.f, 400.f, "%.0f ms");
+            ImGui::Checkbox("Humanize", &cfg_humanize);
+            ImGui::Checkbox("Draw FOV circle", &cfg_fovdraw);
+            ImGui::RadioButton("Head", &config_bone, 0); ImGui::SameLine();
+            ImGui::RadioButton("Chest", &config_bone, 1);
+            ImGui::EndTabItem();
+        }
+
+        // ---- Exploits ----
+        if (ImGui::BeginTabItem("Exploits")) {
+            ImGui::TextDisabled("nothing yet — ideas welcome");
+            ImGui::EndTabItem();
+        }
+
+        // ---- Keybinds ----
+        if (ImGui::BeginTabItem("Keybinds")) {
+            ImGui::TextDisabled("click a key to rebind (press any key)");
+            if (ImGui::BeginTable("kb", 2, ImGuiTableFlags_RowBg | ImGuiTableFlags_BordersInnerV)) {
+                ImGui::TableSetupColumn("Feature");
+                ImGui::TableSetupColumn("Key", ImGuiTableColumnFlags_WidthFixed, 120.f);
+                ImGui::TableHeadersRow();
+                KeybindRow("Menu toggle",   cfg_menu_key, 1);
+                KeybindRow("ESP toggle",    cfg_esp_key,  2);
+                KeybindRow("World ESP",     cfg_wesp_key, 3);
+                KeybindRow("Triggerbot",    cfg_tb_key,   4);
+                KeybindRow("Aimbot",        cfg_aim_key,  5);
+                ImGui::EndTable();
+            }
+            if (cfg_waitkey) ImGui::TextColored(ImVec4(0.7f,0.42f,1.f,1.f), "Press a key...");
+            ImGui::EndTabItem();
+        }
+
+        // ---- Offsets ----
+        if (ImGui::BeginTabItem("Offsets")) {
+            ImGui::Text("Camera matrix: %s", g_camMatrix ? "resolved" : "missing");
+            if (ImGui::Button("Find All Offsets", ImVec2(-1, 34))) findOffsets();
+            ImGui::Separator();
+            ImGui::BeginChild("log", ImVec2(0, 0), true);
+            for (auto& l : g_log) ImGui::TextUnformatted(l.c_str());
+            ImGui::EndChild();
+            ImGui::EndTabItem();
+        }
+
+        ImGui::EndTabBar();
+    }
+    ImGui::End();
 }
 
 // ============================ WINDOW PROC ===================================
@@ -414,30 +743,31 @@ static LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wp, LPARAM lp) {
     if (ImGui_ImplWin32_WndProcHandler(hWnd, msg, wp, lp)) return true;
     switch (msg) {
         case WM_DESTROY: PostQuitMessage(0); return 0;
-        case WM_KEYDOWN: if (wp == VK_INSERT) cfg_open = !cfg_open; break;
     }
-    return DefWindowProc(hWnd, msg, wp, lp);
+    return DefWindowProcW(hWnd, msg, wp, lp);
 }
 
 // ============================ MAIN ==========================================
 int main() {
     initNativeRead();
-
     const std::string title = randTitle();
+    const std::wstring wtitle(title.begin(), title.end());
 
-    WNDCLASSEX wc{ sizeof(wc) };
+    WNDCLASSEXW wc{ sizeof(wc) };
     wc.style = CS_CLASSDC;
     wc.lpfnWndProc = WndProc;
-    wc.hInstance = GetModuleHandle(nullptr);
-    wc.lpszClassName = title.c_str();
+    wc.hInstance = GetModuleHandleW(nullptr);
+    wc.lpszClassName = L"WraithOverlay";
     wc.hCursor = LoadCursor(nullptr, IDC_ARROW);
-    RegisterClassEx(&wc);
+    RegisterClassExW(&wc);
 
     int sw = GetSystemMetrics(SM_CXSCREEN), sh = GetSystemMetrics(SM_CYSCREEN);
+    g_sw = (float)sw; g_sh = (float)sh;
+
     HWND hwnd = CreateWindowExW(
         WS_EX_TOPMOST | WS_EX_TRANSPARENT | WS_EX_LAYERED |
         WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
-        wc.lpszClassName, title.c_str(), WS_POPUP, 0, 0, sw, sh,
+        wc.lpszClassName, wtitle.c_str(), WS_POPUP, 0, 0, sw, sh,
         nullptr, nullptr, wc.hInstance, nullptr);
     g_overlayHwnd = hwnd;
     SetLayeredWindowAttributes(hwnd, 0, 255, LWA_ALPHA);
@@ -475,9 +805,10 @@ int main() {
     ImGui_ImplWin32_Init(hwnd);
     ImGui_ImplDX11_Init(dev, ctx);
 
-    if (P.attach()) { g_gameHwnd = FindWindowW(nullptr, L"RobRun"); }
-    logf("[INIT] Robrun Wraith — INSERT toggles menu");
+    if (P.attach()) g_gameHwnd = FindWindowW(nullptr, L"RobRun");
+    logf("[INIT] Robrun Wraith  --  INSERT toggles menu");
 
+    static bool prevMenuDown = false;
     MSG msg{};
     while (msg.message != WM_QUIT) {
         if (PeekMessage(&msg, nullptr, 0, 0, PM_REMOVE)) {
@@ -487,57 +818,25 @@ int main() {
         ImGui_ImplWin32_NewFrame();
         ImGui::NewFrame();
 
-        if (P.attach()) {
-            updateBounds();
-            updateTopmost();
-        }
+        // menu toggle key (edge-triggered)
+        bool menuDown = (GetAsyncKeyState(cfg_menu_key) & 0x8000) != 0;
+        if (menuDown && !prevMenuDown) cfg_open = !cfg_open;
+        prevMenuDown = menuDown;
+
+        updateKeyCapture();
+
+        if (P.attach()) { updateBounds(); updateTopmost(); }
 
         ImDrawList* dl = ImGui::GetBackgroundDrawList();
         if (P.alive()) {
-            drawEsp(dl, (float)sw, (float)sh);
-            drawFov(dl, (float)sw, (float)sh);
+            drawPlayerEsp(dl, g_sw, g_sh);
+            drawWorldEsp(dl, g_sw, g_sh);
+            drawFov(dl, g_sw, g_sh);
+            doTriggerbot();
+            doSmoothAimbot();
         }
 
-        if (cfg_open) {
-            ImGui::SetNextWindowPos(ImVec2(30, 30), ImGuiCond_FirstUseEver);
-            ImGui::SetNextWindowSize(ImVec2(380, 540), ImGuiCond_FirstUseEver);
-            ImGui::Begin("Robrun Wraith", &cfg_open, ImGuiWindowFlags_NoCollapse);
-
-            if (ImGui::BeginTabBar("tabs")) {
-                if (ImGui::BeginTabItem("Aim")) {
-                    ImGui::Checkbox("Enable Aim Assist", &cfg_aim);
-                    ImGui::Checkbox("Draw FOV", &cfg_fovdraw);
-                    ImGui::SliderFloat("FOV", &cfg_fov, 40.f, 600.f);
-                    ImGui::SliderFloat("Smooth", &cfg_smooth, 0.1f, 30.f);
-                    ImGui::Checkbox("Team Check", &cfg_teamcheck);
-                    ImGui::Checkbox("Visibility Check", &cfg_vischeck);
-                    ImGui::RadioButton("Head", &config_bone, 0); ImGui::SameLine();
-                    ImGui::RadioButton("Chest", &config_bone, 1);
-                    if (ImGui::Button("Set Aim Key")) cfg_waitkey = true;
-                    if (cfg_waitkey) {
-                        for (int k=1;k<256;++k)
-                            if (GetAsyncKeyState(k)&0x8000) { cfg_aimkey=k; cfg_waitkey=false; break; }
-                        ImGui::Text("press a key...");
-                    } else ImGui::Text("Aim Key: 0x%X", cfg_aimkey);
-                    ImGui::EndTabItem();
-                }
-                if (ImGui::BeginTabItem("Visuals")) {
-                    ImGui::Checkbox("ESP", &cfg_esp);
-                    ImGui::EndTabItem();
-                }
-                if (ImGui::BeginTabItem("Offsets")) {
-                    ImGui::Text("Camera matrix: %s", g_camMatrix ? "resolved" : "missing");
-                    if (ImGui::Button("Find Offsets", ImVec2(-1, 32))) findOffsets();
-                    ImGui::Separator();
-                    ImGui::BeginChild("log", ImVec2(0, 0), true);
-                    for (auto& l : g_log) ImGui::TextUnformatted(l.c_str());
-                    ImGui::EndChild();
-                    ImGui::EndTabItem();
-                }
-                ImGui::EndTabBar();
-            }
-            ImGui::End();
-        }
+        if (cfg_open) drawMenu();
 
         ImGui::Render();
         const float clear[4] = { 0, 0, 0, 0 };
