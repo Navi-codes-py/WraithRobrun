@@ -1,9 +1,8 @@
 // Robrun Wraith — external overlay (C++20, ImGui + DX11)
 // EAC: RPM reads + own overlay window only. No writes, no injection.
 
-#define ROBRUN_EXE "Robrun.exe"
-#define WIDEN2(x) L##x
-#define WIDEN(x)  WIDEN2(x)
+#define ROBRUN_EXE "ROB RUN.exe"
+#define ROBRUN_WND L"ROB RUN"
 
 #include <windows.h>
 #include <winternl.h>
@@ -81,17 +80,17 @@ struct Proc {
         pid = 0;
         HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
         if (snap == INVALID_HANDLE_VALUE) return false;
-        PROCESSENTRY32 pe{ sizeof(pe) };
-        for (BOOL ok = Process32First(snap, &pe); ok; ok = Process32Next(snap, &pe))
-            if (_wcsicmp(pe.szExeFile, WIDEN(ROBRUN_EXE)) == 0) { pid = pe.th32ProcessID; break; }
+        PROCESSENTRY32W pe{ sizeof(pe) };
+        for (BOOL ok = Process32FirstW(snap, &pe); ok; ok = Process32NextW(snap, &pe))
+            if (_wcsicmp(pe.szExeFile, L"ROB RUN.exe") == 0) { pid = pe.th32ProcessID; break; }
         CloseHandle(snap);
         if (!pid) return false;
 
         HANDLE ms = CreateToolhelp32Snapshot(TH32CS_SNAPMODULE | TH32CS_SNAPMODULE32, pid);
         if (ms == INVALID_HANDLE_VALUE) return false;
-        MODULEENTRY32 me{ sizeof(me) };
-        for (BOOL ok = Module32First(ms, &me); ok; ok = Module32Next(ms, &me))
-            if (_wcsicmp(me.szModule, WIDEN(ROBRUN_EXE)) == 0) { base = (uintptr_t)me.modBaseAddr; break; }
+        MODULEENTRY32W me{ sizeof(me) };
+        for (BOOL ok = Module32FirstW(ms, &me); ok; ok = Module32NextW(ms, &me))
+            if (_wcsicmp(me.szModule, L"ROB RUN.exe") == 0) { base = (uintptr_t)me.modBaseAddr; break; }
         CloseHandle(ms);
         return base != 0;
     }
@@ -194,7 +193,7 @@ static void logf(const char* s) {
 static const char* keyName(int vk) {
     static char buf[32];
     switch (vk) {
-        case 0: return "—";
+        case 0: return "-";
         case VK_LBUTTON: return "LMB";
         case VK_RBUTTON: return "RMB";
         case VK_MBUTTON: return "MMB";
@@ -288,7 +287,7 @@ static void refreshChain() {
 
 static void findOffsets() {
     g_log.clear();
-    if (!P.attach()) { logf("[FAIL] process not found - is RobRun running?"); return; }
+    if (!P.attach()) { logf("[FAIL] process not found - is ROB RUN running?"); return; }
     Report R;
 
     uintptr_t gom = P.ptr(P.base + GOM_RVA);
@@ -608,8 +607,8 @@ static void doSmoothAimbot() {
 // ============================ TOPMOST / BOUNDS ==============================
 static void updateTopmost() {
     if (!g_overlayHwnd) return;
-    if (!g_gameHwnd) g_gameHwnd = FindWindowW(nullptr, L"RobRun");
-    bool shouldBe = g_gameHwnd && GetForegroundWindow() == g_gameHwnd;
+    if (!g_gameHwnd) g_gameHwnd = FindWindowW(nullptr, ROBRUN_WND);
+    bool shouldBe = (g_gameHwnd && GetForegroundWindow() == g_gameHwnd) || cfg_open;
     if (shouldBe == g_topmost) return;
     SetWindowPos(g_overlayHwnd, shouldBe ? HWND_TOPMOST : HWND_NOTOPMOST,
                  0,0,0,0, SWP_NOMOVE|SWP_NOSIZE|SWP_NOACTIVATE);
@@ -818,7 +817,7 @@ static bool SliderFloatC(const char* id, float* v, float vmin, float vmax, const
 static int g_selTab  = 0;
 static int g_selFeat = 0;
 static const char* kTabs[] = { "Combat", "Visuals", "World", "Input", "Offsets" };
-static const char* kTabSubs[] = { "aim · trigger", "boxes · health", "cars · vans", "keybinds", "live chain" };
+static const char* kTabSubs[] = { "aim / trigger", "boxes / health", "cars / vans", "keybinds", "live chain" };
 static int kNumTabs = 5;
 
 static void Sidebar(float x, float y, float w, float h, float alpha) {
@@ -833,7 +832,7 @@ static void Sidebar(float x, float y, float w, float h, float alpha) {
         dl->AddImage((ImTextureID)g_gengarTex, ImVec2(x+16, y+26), ImVec2(x+52, y+62));
     }
     dl->AddText(ImVec2(x+64, y+26), colA(IM_COL32(255,255,255,255), alpha), "Wraith Services");
-    dl->AddText(ImVec2(x+64, y+46), colA(IM_COL32(85,85,90,255), alpha), "overlay · v5");
+    dl->AddText(ImVec2(x+64, y+46), colA(IM_COL32(85,85,90,255), alpha), "overlay / v5");
 
     float pillY = animLerp(ImGui::GetID("##tabpill"), (float)g_selTab, 20.f, ImGui::GetIO().DeltaTime);
     float tabH = 48.f, top = y+96.f;
@@ -885,7 +884,7 @@ static void ModuleRow(float x, float y, float w, float h, const char* title, con
         char tid[32]; snprintf(tid,sizeof(tid),"tg%d",idx);
         PillToggle(tid, 40.f, 20.f, v);
     } else {
-        const char* b = "—";
+        const char* b = "-";
         ImVec2 tsz = ImGui::CalcTextSize(b);
         dl->AddRectFilled(ImVec2(x+w-14-tsz.x-16, y+16), ImVec2(x+w-14, y+h-16),
                           IM_COL32(34,34,38,255), 8.f);
@@ -1120,7 +1119,7 @@ int main() {
     ImGui_ImplDX11_Init(dev, ctx);
     makeGengarTexture(dev);
 
-    if (P.attach()) g_gameHwnd = FindWindowW(nullptr, L"RobRun");
+    if (P.attach()) g_gameHwnd = FindWindowW(nullptr, ROBRUN_WND);
     logf("[INIT] Robrun Wraith  --  INSERT toggles menu, END quits");
 
     static bool prevMenuDown = false;
