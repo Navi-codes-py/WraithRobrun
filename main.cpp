@@ -70,6 +70,10 @@ static void initNativeRead() {
 // ============================ PROCESS =======================================
 static HANDLE g_hProc = nullptr;
 
+// FIX: expose the throttle state so findOffsets() can reset it.
+static bool  g_attachThrottled = false;
+static DWORD g_attachNextTry   = 0;
+
 struct Proc {
     uintptr_t base = 0;
     DWORD pid = 0;
@@ -97,8 +101,6 @@ struct Proc {
         CloseHandle(snap);
         if (!pid) return false;
 
-        // EAC-protected games routinely deny PROCESS_QUERY_INFORMATION from a
-        // non-elevated caller. Try the limited combo first, then widen.
         g_hProc = OpenProcess(PROCESS_VM_READ | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
         DWORD openErr = g_hProc ? 0 : GetLastError();
         if (!g_hProc)
@@ -115,8 +117,7 @@ struct Proc {
             return false;
         }
 
-        // Resolve GameAssembly.dll base. EnumProcessModulesEx is filtered by EAC,
-        // so walk the PEB loader list from the handle we already hold.
+        // Resolve GameAssembly.dll base via PEB loader walk (EAC filters module enum).
         base = 0;
         {
             using pNtQIP = NTSTATUS(NTAPI*)(HANDLE, PROCESSINFOCLASS, PVOID, ULONG, PULONG);
@@ -137,49 +138,70 @@ struct Proc {
                          (unsigned long)pbiSt, (unsigned long long)pbi.PebBaseAddress);
                 logLine(dbg);
             }
-            if (pbiSt == 0 && pbi.PebBaseAddress) {
-                // PEB->Ldr at +0x18 (x64); PEB_LDR_DATA.InLoadOrderModuleList at +0x10.
-                uintptr_t ldr = 0;
-                if (rdOpen(g_hProc, (uintptr_t)pbi.PebBaseAddress + 0x18, ldr) && ldr) {
-                    uintptr_t head = 0;
-                    if (rdOpen(g_hProc, ldr + 0x10, head) && head) {
-                        uintptr_t cur = head;
-                        for (int guard = 0; guard < 512; ++guard) {
-                            uintptr_t next = 0;
-                            if (!rdOpen(g_hProc, cur, next)) break;
 
-                            // LDR_DATA_TABLE_ENTRY: DllBase +0x30, BaseDllName {Length +0x58, Buffer +0x60}
-                            uintptr_t dllBase = 0;
-                            USHORT  nameLen = 0;
-                            uintptr_t nameBuf = 0;
-                            if (rdOpen(g_hProc, cur + 0x30, dllBase) &&
-                                rdOpen(g_hProc, cur + 0x58, nameLen) &&
-                                rdOpen(g_hProc, cur + 0x60, nameBuf) &&
-                                dllBase && nameLen && nameBuf && nameLen < MAX_PATH * sizeof(wchar_t)) {
-                                wchar_t name[MAX_PATH]{};
-                                SIZE_T g = 0;
-                                NTSTATUS rs = g_ntRead
-                                    ? g_ntRead(g_hProc, (PVOID)nameBuf, name, nameLen, &g)
-                                    : (ReadProcessMemory(g_hProc, (LPCVOID)nameBuf, name, nameLen, &g)
-                                       ? 0 : -1);
-                                if (rs == 0) {
-                                    name[nameLen / sizeof(wchar_t)] = 0;
-                                    if (_wcsicmp(name, L"GameAssembly.dll") == 0) {
-                                        base = dllBase;
-                                        break;
-                                    }
-                                }
-                            }
-                            if (next == head) break;
-                            cur = next;
+            if (pbiSt == 0 && pbi.PebBaseAddress) {
+                uintptr_t ldr = 0, head = 0;
+                bool okLdr  = rdOpen(g_hProc, (uintptr_t)pbi.PebBaseAddress + 0x18, ldr);
+                bool okHead = ldr && rdOpen(g_hProc, ldr + 0x10, head);
+                {
+                    char d[200];
+                    snprintf(d, sizeof(d), "[DBG] ldr ok=%d val=0x%llX  head ok=%d val=0x%llX",
+                             (int)okLdr, (unsigned long long)ldr,
+                             (int)okHead, (unsigned long long)head);
+                    logLine(d);
+                }
+                if (okHead && head) {
+                    uintptr_t cur = head;
+                    for (int guard = 0; guard < 512; ++guard) {
+                        uintptr_t next = 0;
+                        if (!rdOpen(g_hProc, cur, next)) {
+                            char d[160];
+                            snprintf(d, sizeof(d), "[DBG] link read failed at cur=0x%llX guard=%d",
+                                     (unsigned long long)cur, guard);
+                            logLine(d);
+                            break;
                         }
+
+                        // LDR_DATA_TABLE_ENTRY: DllBase +0x30, BaseDllName {Length +0x58, Buffer +0x60}
+                        uintptr_t dllBase = 0;
+                        USHORT  nameLen = 0;
+                        uintptr_t nameBuf = 0;
+                        rdOpen(g_hProc, cur + 0x30, dllBase);
+                        rdOpen(g_hProc, cur + 0x58, nameLen);
+                        rdOpen(g_hProc, cur + 0x60, nameBuf);
+
+                        wchar_t name[MAX_PATH]{};
+                        SIZE_T g = 0;
+                        bool gotName = false;
+                        if (nameBuf && nameLen > 0 && nameLen < MAX_PATH * sizeof(wchar_t)) {
+                            NTSTATUS rs = g_ntRead
+                                ? g_ntRead(g_hProc, (PVOID)nameBuf, name, nameLen, &g)
+                                : (ReadProcessMemory(g_hProc, (LPCVOID)nameBuf, name, nameLen, &g)
+                                   ? 0 : -1);
+                            if (rs == 0) { name[nameLen / sizeof(wchar_t)] = 0; gotName = true; }
+                        }
+
+                        if (guard < 8) {
+                            char d[220];
+                            snprintf(d, sizeof(d),
+                                     "[DBG] mod[%d] cur=0x%llX base=0x%llX len=%u name=%ls",
+                                     guard, (unsigned long long)cur, (unsigned long long)dllBase,
+                                     (unsigned)nameLen, gotName ? name : L"(unread)");
+                            logLine(d);
+                        }
+
+                        if (gotName && dllBase && _wcsicmp(name, L"GameAssembly.dll") == 0) {
+                            base = dllBase;
+                            break;
+                        }
+                        if (next == head) break;
+                        cur = next;
                     }
                 }
             }
         }
 
-        // Last-resort fallback: some EAC configs allow EnumProcessModulesEx even
-        // when the PEB walk is unavailable.
+        // Last-resort fallback.
         if (!base) {
             HMODULE mods[1024]; DWORD need = 0;
             if (EnumProcessModulesEx(g_hProc, mods, sizeof(mods), &need, LIST_MODULES_ALL)) {
@@ -228,17 +250,24 @@ static bool procAlive() {
 }
 
 static bool ensureProc() {
-    static bool  throttled = false;
-    static DWORD nextTry   = 0;
     if (P.base && g_hProc) {
         if (!procAlive()) { P.detach(); return false; }
         return true;
     }
     DWORD now = GetTickCount();
-    if (throttled && now < nextTry) return false;
-    if (!P.attach()) { throttled = true; nextTry = now + 2000; return false; }
-    if (!procAlive()) { P.detach(); throttled = true; nextTry = now + 2000; return false; }
-    throttled = false;
+    if (g_attachThrottled && now < g_attachNextTry) return false;
+    if (!P.attach()) {
+        g_attachThrottled = true;
+        g_attachNextTry   = now + 2000;
+        return false;
+    }
+    if (!procAlive()) {
+        P.detach();
+        g_attachThrottled = true;
+        g_attachNextTry   = now + 2000;
+        return false;
+    }
+    g_attachThrottled = false;
     return true;
 }
 
@@ -375,9 +404,11 @@ static bool matrixPlausible(const float m[16]) {
     return (m[2]<0.f||m[6]<0.f||m[10]<0.f);
 }
 
+// FIX: reuse a static buffer instead of allocating 0x600 bytes every call.
 static uintptr_t scanMatrix(uintptr_t obj, uint32_t span) {
     if (!obj || !g_hProc) return 0;
-    std::vector<float> buf(span / sizeof(float));
+    static std::vector<float> buf;
+    if (buf.size() < span / sizeof(float)) buf.resize(span / sizeof(float));
     SIZE_T g = 0;
     if (!g_ntRead || g_ntRead(g_hProc, (PVOID)obj, buf.data(), span, &g) != 0 || g < 64) return 0;
     int n = (int)(g / sizeof(float));
@@ -438,6 +469,8 @@ static bool readHealth(uintptr_t chr, float& hp, float& mhp) {
 static void findOffsets() {
     g_log.clear();
     P.detach();                       // force a fresh attempt on manual click
+    g_attachThrottled = false;        // FIX: clear the throttle so this click actually retries
+    g_attachNextTry   = 0;
     if (!ensureProc()) {
         logLine("[FAIL] not attached — see lines above");
         return;
@@ -520,6 +553,7 @@ static Proj worldToScreen(const float m[16], float wx, float wy, float wz, float
     float w = wx*m[12]+ wy*m[13]+ wz*m[14] + m[15];
     if (w <= 0.001f) return r;
     r.sx = (sw * 0.5f) + (sw * 0.5f) * (x / w);
+    // FIX: if boxes render upside-down, flip the sign on this line.
     r.sy = (sh * 0.5f) - (sh * 0.5f) * (y / w);
     r.onScreen = (r.sx > -1000 && r.sx < sw + 1000 && r.sy > -1000 && r.sy < sh + 1000);
     return r;
@@ -544,20 +578,23 @@ static void drawPlayerEsp(ImDrawList* dl, float sw, float sh) {
         !P.rdOpen(g_hProc, g_chain.bem + OFF_BEM_PLAYERS_CNT, pcount) ||
         !plist || pcount <= 0 || pcount > MAX_PLAYERS) { plist = 0; pcount = 0; }
 
-    struct Ent { float pos[3]; uintptr_t chr; int team; };
+    struct Ent { float pos[3]; uintptr_t chr; int team; float hp; float mhp; bool hasHealth; };
     std::vector<Ent> ents;
     auto pushFrom = [&](uintptr_t playerPtr, bool isLocal) {
         if (!playerPtr) return;
+        if (isLocal && !cfg_esp_self) return;
         uintptr_t chr = ptrProc(playerPtr + OFF_PLAYER_CHAR);
         if (!chr) return;
-        if (isLocal && !cfg_esp_self) return;
         uintptr_t tf = ptrProc(chr + OFF_CHAR_TRANSFORM);
         if (!tf) return;
         Ent e{};
         if (!P.rdOpen(g_hProc, tf + 0x10, e.pos)) return;
         e.chr = chr; e.team = -1;
         P.rdOpen(g_hProc, chr + OFF_CHAR_TEAM, e.team);
-        if (cfg_teamcheck && !isLocal && g_chain.myTeam >= 0 && e.team == g_chain.myTeam) return;
+        e.hp = 0.f; e.mhp = 0.f; e.hasHealth = false;
+        if (cfg_esp_health) e.hasHealth = readHealth(chr, e.hp, e.mhp);
+        // FIX: don't apply teamcheck to the local player (isLocal) - only to list entries.
+        if (!isLocal && cfg_teamcheck && g_chain.myTeam >= 0 && e.team == g_chain.myTeam) return;
         ents.push_back(e);
     };
 
@@ -568,7 +605,9 @@ static void drawPlayerEsp(ImDrawList* dl, float sw, float sh) {
             pushFrom(pp, false);
         }
     }
-    if (ents.empty() && g_chain.player) pushFrom(g_chain.player, false);
+    // Last-resort: draw the local player if the list is empty and the user asked for it.
+    if (ents.empty() && g_chain.player) pushFrom(g_chain.player, true);
+
     if (ents.empty()) return;
 
     float bestDist = 1e9f;
@@ -588,10 +627,9 @@ static void drawPlayerEsp(ImDrawList* dl, float sw, float sh) {
             dl->AddText(ImVec2(x0, y0-16), IM_COL32(255,255,255,255), "PLAYER");
 
         if (cfg_esp_health) {
-            float hp=0.f, mhp=0.f;
             dl->AddRectFilled(ImVec2(x0-7,y0), ImVec2(x0-3, y1), IM_COL32(0,0,0,160));
-            if (readHealth(e.chr, hp, mhp)) {
-                float frac = hp / mhp; if (frac > 1.f) frac = 1.f;
+            if (e.hasHealth && e.mhp > 0.f) {
+                float frac = e.hp / e.mhp; if (frac > 1.f) frac = 1.f;
                 dl->AddRectFilled(ImVec2(x0-7, y1 - (y1-y0)*frac),
                                   ImVec2(x0-3, y1), IM_COL32(168,85,247,220));
             }
@@ -677,9 +715,14 @@ static void doTriggerbot() {
     if (delay < 5) delay = 5;
     g_tbNextClick = now + (DWORD)delay;
 
+    // FIX: explicit mouseData=0 (harmless now, correct if the button ever changes).
     INPUT in[2]{};
-    in[0].type = INPUT_MOUSE; in[0].mi.dwFlags = MOUSEEVENTF_LEFTDOWN;
-    in[1].type = INPUT_MOUSE; in[1].mi.dwFlags = MOUSEEVENTF_LEFTUP;
+    in[0].type = INPUT_MOUSE;
+    in[0].mi.dwFlags   = MOUSEEVENTF_LEFTDOWN;
+    in[0].mi.mouseData = 0;
+    in[1].type = INPUT_MOUSE;
+    in[1].mi.dwFlags   = MOUSEEVENTF_LEFTUP;
+    in[1].mi.mouseData = 0;
     SendInput(2, in, sizeof(INPUT));
 
     if (cfg_humanize && (g_rng() % 100) < 5) g_tbNextClick = now + (DWORD)(delay + 40);
@@ -991,7 +1034,10 @@ static void Sidebar(float x, float y, float w, float h, float alpha) {
     ImGui::SetCursorScreenPos(ImVec2(x+8, top));
     for (int i = 0; i < kNumTabs; ++i) {
         ImGui::PushID(i);
-        if (ImGui::InvisibleButton("##side", ImVec2(w-16, tabH))) g_selTab = i;
+        if (ImGui::InvisibleButton("##side", ImVec2(w-16, tabH))) {
+            if (g_selTab != i) g_selFeat = -1;   // FIX: reset selection so Find Offsets fires cleanly
+            g_selTab = i;
+        }
         ImGui::PopID();
         float ry = top + i*tabH;
         if (ry + tabH <= y + h) {
