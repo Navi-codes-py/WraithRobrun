@@ -64,13 +64,16 @@ static void initNativeRead() {
 }
 
 // ============================ PROCESS =======================================
+static HANDLE g_hProc = nullptr;   // forward-declared so Proc::attach() can set it
+
 struct Proc {
     uintptr_t base = 0;
     DWORD pid = 0;
 
     bool attach() {
-        if (base) return true;
-        pid = 0;
+        if (base && g_hProc) return true;
+        pid = 0; base = 0;
+
         HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
         if (snap == INVALID_HANDLE_VALUE) return false;
         PROCESSENTRY32W pe{ sizeof(pe) };
@@ -79,16 +82,32 @@ struct Proc {
         CloseHandle(snap);
         if (!pid) return false;
 
+        // RVAs are relative to GameAssembly.dll, not the exe.
         HANDLE ms = CreateToolhelp32Snapshot(TH32CS_SNAPMODULE | TH32CS_SNAPMODULE32, pid);
         if (ms == INVALID_HANDLE_VALUE) return false;
         MODULEENTRY32W me{ sizeof(me) };
-        for (BOOL ok = Module32FirstW(ms, &me); ok; ok = Module32NextW(ms, &me))
-            if (_wcsicmp(me.szModule, L"ROB RUN.exe") == 0) { base = (uintptr_t)me.modBaseAddr; break; }
+        for (BOOL ok = Module32FirstW(ms, &me); ok; ok = Module32NextW(ms, &me)) {
+            if (_wcsicmp(me.szModule, L"GameAssembly.dll") == 0) {
+                base = (uintptr_t)me.modBaseAddr;
+                break;
+            }
+        }
+        if (!base) { // fallback: first module
+            MODULEENTRY32W me2{ sizeof(me2) };
+            if (Module32FirstW(ms, &me2)) base = (uintptr_t)me2.modBaseAddr;
+        }
         CloseHandle(ms);
-        return base != 0;
+        if (!base) return false;
+
+        g_hProc = OpenProcess(PROCESS_VM_READ | PROCESS_QUERY_INFORMATION, FALSE, pid);
+        if (!g_hProc) { base = 0; pid = 0; return false; }
+        return true;
     }
 
-    void detach() { base = 0; pid = 0; }
+    void detach() {
+        if (g_hProc) { CloseHandle(g_hProc); g_hProc = nullptr; }
+        base = 0; pid = 0;
+    }
 
     template<typename T> bool rdOpen(HANDLE h, uintptr_t a, T& o) const {
         if (!a || !h) return false;
@@ -102,7 +121,6 @@ struct Proc {
 };
 
 static Proc P;
-static HANDLE g_hProc = nullptr;
 
 static bool procAlive() {
     if (!P.pid || !g_hProc) return false;
@@ -111,16 +129,12 @@ static bool procAlive() {
 }
 
 static bool ensureProc() {
-    if (!P.attach()) { g_hProc = nullptr; return false; }
-    if (!g_hProc) {
-        g_hProc = OpenProcess(PROCESS_VM_READ | PROCESS_QUERY_INFORMATION, FALSE, P.pid);
-        if (!g_hProc) return false;
+    if (P.base && g_hProc) {
+        if (!procAlive()) { P.detach(); return false; }
+        return true;
     }
-    if (!procAlive()) {
-        if (g_hProc) { CloseHandle(g_hProc); g_hProc = nullptr; }
-        P.detach();
-        return false;
-    }
+    if (!P.attach()) return false;
+    if (!procAlive()) { P.detach(); return false; }
     return true;
 }
 
@@ -319,7 +333,14 @@ static bool readHealth(uintptr_t chr, float& hp, float& mhp) {
 
 static void findOffsets() {
     g_log.clear();
-    if (!ensureProc()) { logf("[FAIL] process not found - is ROB RUN.exe running?"); return; }
+    if (!ensureProc()) {
+        char b[200];
+        snprintf(b, sizeof(b), "[FAIL] attach: pid=%lu base=0x%llX err=%lu",
+                 P.pid, (unsigned long long)P.base, GetLastError());
+        logf(b);
+        logf("  process=ROB RUN.exe  module=GameAssembly.dll (+fallback)");
+        return;
+    }
     Report R;
 
     uintptr_t gom  = ptrProc(P.base + GOM_RVA);
@@ -411,7 +432,6 @@ static void invalidatePlayerBox() { g_lastPlayerBox = Box{}; }
 static void drawPlayerEsp(ImDrawList* dl, float sw, float sh) {
     g_lastPlayerBox.valid = false;
     if (!cfg_esp || !g_camMatrix) return;
-    if ((g_rng() % 16) == 0) return;
 
     refreshChain();
     if (!g_chain.bm || !g_hProc) return;
@@ -799,7 +819,6 @@ static void PillToggle(const char* id, float w, float h, bool* v) {
     dl->AddCircleFilled(ImVec2(tx, p.y+h*0.5f), r, IM_COL32(255,255,255,255));
 }
 
-// Cursor is advanced by InvisibleButton's own item rect — no trailing SetCursorScreenPos.
 static bool SliderFloatC(const char* id, float* v, float vmin, float vmax, const char* fmt, float w) {
     if (w <= 0.f) w = 120.f;
     ImDrawList* dl = ImGui::GetWindowDrawList();
@@ -1047,7 +1066,6 @@ static void Right(float x, float y, float w, float h) {
     float sw_ = w - 28.f;
     if (sw_ < 40.f) sw_ = 40.f;
 
-    // Bounded child so the settings block can never exceed topH.
     ImGui::SetCursorScreenPos(ImVec2(x+14, y+44));
     float childH = topH - 54.f;
     if (childH < 40.f) childH = 40.f;
@@ -1088,15 +1106,14 @@ static void Right(float x, float y, float w, float h) {
             ImGui::BeginChild("##log", ImVec2(0, logH), false,
                               ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoBackground);
             for (auto& l : g_log) ImGui::TextUnformatted(l.c_str());
-            ImGui::Dummy(ImVec2(0, 1));   // grow child to last line
+            ImGui::Dummy(ImVec2(0, 1));
             ImGui::EndChild();
             break;
         }
     }
-    ImGui::Dummy(ImVec2(1, 1));       // grow settings child
+    ImGui::Dummy(ImVec2(1, 1));
     ImGui::EndChild();
 
-    // Bottom bone card — bounded.
     dl->AddRectFilled(ImVec2(x,botY), ImVec2(x+w,botY+botH), IM_COL32(20,20,22,255), 16.f);
     dl->AddRect(ImVec2(x,botY), ImVec2(x+w,botY+botH), IM_COL32(34,34,37,255), 16.f);
     dl->AddText(ImVec2(x+16, botY+14), IM_COL32(130,138,152,255), "Target Bone");
@@ -1286,7 +1303,6 @@ int main() {
     ImGui_ImplWin32_Shutdown();
     ImGui::DestroyContext();
     if (g_gengarTex) { g_gengarTex->Release(); g_gengarTex = nullptr; }
-    if (g_hProc) { CloseHandle(g_hProc); g_hProc = nullptr; }
     P.detach();
     return 0;
 }
