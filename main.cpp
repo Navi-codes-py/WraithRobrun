@@ -70,7 +70,6 @@ static void initNativeRead() {
 // ============================ PROCESS =======================================
 static HANDLE g_hProc = nullptr;
 
-// FIX: expose the throttle state so findOffsets() can reset it.
 static bool  g_attachThrottled = false;
 static DWORD g_attachNextTry   = 0;
 
@@ -117,110 +116,113 @@ struct Proc {
             return false;
         }
 
-        // Resolve GameAssembly.dll base via PEB loader walk (EAC filters module enum).
+        // ---------- Resolve GameAssembly.dll base ----------
+        // EAC hooks NtQueryInformationProcess (fake PEB) + filters the loader list.
+        // Strategy: enumerate modules for a *legit* base, then walk committed
+        // image pages looking for the il2cpp PE. Works on any Steam/EAC unity title.
         base = 0;
+
+        // (A) Enumerate modules - even if GameAssembly.dll is hidden, the exe itself
+        //     is usually still visible and gives us the process image base.
+        uintptr_t imageBase = 0;
         {
-            using pNtQIP = NTSTATUS(NTAPI*)(HANDLE, PROCESSINFOCLASS, PVOID, ULONG, PULONG);
-            HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
-            pNtQIP NtQueryInformationProcess =
-                ntdll ? (pNtQIP)GetProcAddress(ntdll, "NtQueryInformationProcess") : nullptr;
-
-            PROCESS_BASIC_INFORMATION pbi{};
-            ULONG retLen = 0;
-            NTSTATUS pbiSt = -1;
-            if (NtQueryInformationProcess) {
-                pbiSt = NtQueryInformationProcess(g_hProc, ProcessBasicInformation,
-                                                  &pbi, sizeof(pbi), &retLen);
-            }
-            {
-                char dbg[160];
-                snprintf(dbg, sizeof(dbg), "[DBG] NtQueryInformationProcess st=0x%lX peb=0x%llX",
-                         (unsigned long)pbiSt, (unsigned long long)pbi.PebBaseAddress);
-                logLine(dbg);
-            }
-
-            if (pbiSt == 0 && pbi.PebBaseAddress) {
-                uintptr_t ldr = 0, head = 0;
-                bool okLdr  = rdOpen(g_hProc, (uintptr_t)pbi.PebBaseAddress + 0x18, ldr);
-                bool okHead = ldr && rdOpen(g_hProc, ldr + 0x10, head);
-                {
-                    char d[200];
-                    snprintf(d, sizeof(d), "[DBG] ldr ok=%d val=0x%llX  head ok=%d val=0x%llX",
-                             (int)okLdr, (unsigned long long)ldr,
-                             (int)okHead, (unsigned long long)head);
-                    logLine(d);
-                }
-                if (okHead && head) {
-                    uintptr_t cur = head;
-                    for (int guard = 0; guard < 512; ++guard) {
-                        uintptr_t next = 0;
-                        if (!rdOpen(g_hProc, cur, next)) {
-                            char d[160];
-                            snprintf(d, sizeof(d), "[DBG] link read failed at cur=0x%llX guard=%d",
-                                     (unsigned long long)cur, guard);
-                            logLine(d);
-                            break;
-                        }
-
-                        // LDR_DATA_TABLE_ENTRY: DllBase +0x30, BaseDllName {Length +0x58, Buffer +0x60}
-                        uintptr_t dllBase = 0;
-                        USHORT  nameLen = 0;
-                        uintptr_t nameBuf = 0;
-                        rdOpen(g_hProc, cur + 0x30, dllBase);
-                        rdOpen(g_hProc, cur + 0x58, nameLen);
-                        rdOpen(g_hProc, cur + 0x60, nameBuf);
-
-                        wchar_t name[MAX_PATH]{};
-                        SIZE_T g = 0;
-                        bool gotName = false;
-                        if (nameBuf && nameLen > 0 && nameLen < MAX_PATH * sizeof(wchar_t)) {
-                            NTSTATUS rs = g_ntRead
-                                ? g_ntRead(g_hProc, (PVOID)nameBuf, name, nameLen, &g)
-                                : (ReadProcessMemory(g_hProc, (LPCVOID)nameBuf, name, nameLen, &g)
-                                   ? 0 : -1);
-                            if (rs == 0) { name[nameLen / sizeof(wchar_t)] = 0; gotName = true; }
-                        }
-
-                        if (guard < 8) {
-                            char d[220];
-                            snprintf(d, sizeof(d),
-                                     "[DBG] mod[%d] cur=0x%llX base=0x%llX len=%u name=%ls",
-                                     guard, (unsigned long long)cur, (unsigned long long)dllBase,
-                                     (unsigned)nameLen, gotName ? name : L"(unread)");
-                            logLine(d);
-                        }
-
-                        if (gotName && dllBase && _wcsicmp(name, L"GameAssembly.dll") == 0) {
-                            base = dllBase;
-                            break;
-                        }
-                        if (next == head) break;
-                        cur = next;
-                    }
-                }
-            }
-        }
-
-        // Last-resort fallback.
-        if (!base) {
             HMODULE mods[1024]; DWORD need = 0;
             if (EnumProcessModulesEx(g_hProc, mods, sizeof(mods), &need, LIST_MODULES_ALL)) {
                 int n = (int)(need / sizeof(HMODULE));
                 if (n > (int)(sizeof(mods) / sizeof(HMODULE)))
                     n = (int)(sizeof(mods) / sizeof(HMODULE));
                 for (int i = 0; i < n; ++i) {
+                    uintptr_t mb = (uintptr_t)mods[i];
+                    if (!mb) continue;
+                    if (!imageBase) imageBase = mb;  // first module is the exe
                     wchar_t nm[MAX_PATH]{};
-                    if (!GetModuleBaseNameW(g_hProc, mods[i], nm, MAX_PATH)) continue;
-                    if (_wcsicmp(nm, L"GameAssembly.dll") == 0) { base = (uintptr_t)mods[i]; break; }
+                    if (GetModuleBaseNameW(g_hProc, mods[i], nm, MAX_PATH) &&
+                        _wcsicmp(nm, L"GameAssembly.dll") == 0) {
+                        base = mb;
+                        break;
+                    }
                 }
             }
+            char d[160];
+            snprintf(d, sizeof(d), "[DBG] enum mods: imageBase=0x%llX base=0x%llX",
+                     (unsigned long long)imageBase, (unsigned long long)base);
+            logLine(d);
+        }
+
+        // (B) Scan memory for the il2cpp PE if the module list didn't give it to us.
+        if (!base) {
+            uintptr_t addr = imageBase ? imageBase : 0;
+            int scans = 0;
+            MEMORY_BASIC_INFORMATION mbi{};
+            while (VirtualQueryEx(g_hProc, (LPCVOID)addr, &mbi, sizeof(mbi))) {
+                if (mbi.State == MEM_COMMIT &&
+                    (mbi.Type == MEM_IMAGE || mbi.Type == MEM_MAPPED || mbi.Type == MEM_PRIVATE) &&
+                    (mbi.Protect & (PAGE_READONLY | PAGE_READWRITE | PAGE_WRITECOPY |
+                                    PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE |
+                                    PAGE_EXECUTE_WRITECOPY))) {
+                    WORD mz = 0;
+                    if (rdOpen(g_hProc, (uintptr_t)mbi.BaseAddress, mz) && mz == 0x5A4D) {
+                        uint32_t peOff = 0;
+                        if (rdOpen(g_hProc, (uintptr_t)mbi.BaseAddress + 0x3C, peOff) &&
+                            peOff < 0x2000) {
+                            uintptr_t nt = (uintptr_t)mbi.BaseAddress + peOff;
+                            uint32_t sig = 0; rdOpen(g_hProc, nt, sig);
+                            if (sig == 0x00004550) {
+                                // Export directory: PE32+ DataDirectory[0] at nt+0x18+0x70.
+                                uint32_t expRva = 0, expSize = 0;
+                                rdOpen(g_hProc, nt + 0x18 + 0x70, expRva);
+                                rdOpen(g_hProc, nt + 0x18 + 0x74, expSize);
+                                bool hasIl2cpp = false;
+                                if (expRva && expSize) {
+                                    uintptr_t exp = (uintptr_t)mbi.BaseAddress + expRva;
+                                    uint32_t numNames = 0, namesRva = 0;
+                                    rdOpen(g_hProc, exp + 0x18, numNames);
+                                    rdOpen(g_hProc, exp + 0x20, namesRva);
+                                    for (uint32_t i = 0; i < numNames && i < 64; ++i) {
+                                        uint32_t nameRva = 0;
+                                        rdOpen(g_hProc, (uintptr_t)mbi.BaseAddress + namesRva + i * 4, nameRva);
+                                        if (!nameRva) continue;
+                                        char nbuf[48]{};
+                                        SIZE_T g = 0;
+                                        bool ok = g_ntRead
+                                            ? (g_ntRead(g_hProc,
+                                                (PVOID)((uintptr_t)mbi.BaseAddress + nameRva),
+                                                nbuf, sizeof(nbuf) - 1, &g) == 0)
+                                            : (ReadProcessMemory(g_hProc,
+                                                (LPCVOID)((uintptr_t)mbi.BaseAddress + nameRva),
+                                                nbuf, sizeof(nbuf) - 1, &g) != 0);
+                                        if (!ok) continue;
+                                        if (strncmp(nbuf, "il2cpp_", 7) == 0) { hasIl2cpp = true; break; }
+                                    }
+                                }
+                                if (hasIl2cpp) {
+                                    base = (uintptr_t)mbi.BaseAddress;
+                                    char d[160];
+                                    snprintf(d, sizeof(d), "[OK] scan found il2cpp image 0x%llX",
+                                             (unsigned long long)base);
+                                    logLine(d);
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    ++scans;
+                }
+                uintptr_t next = (uintptr_t)mbi.BaseAddress + mbi.RegionSize;
+                if (next <= addr) break;  // overflow guard
+                addr = next;
+                if (addr >= 0x00007FFFFFFFFFFFULL) break;
+            }
+            char d[120];
+            snprintf(d, sizeof(d), "[DBG] scan regions checked=%d", scans);
+            logLine(d);
         }
 
         if (!base) {
             char b[200];
             snprintf(b, sizeof(b),
                      "[FAIL] base=0: GameAssembly.dll not found "
-                     "(PEB walk + EnumProcessModulesEx both empty)");
+                     "(module enum + VirtualQuery scan both empty)");
             logLine(b);
             CloseHandle(g_hProc); g_hProc = nullptr;
             pid = 0;
@@ -404,7 +406,6 @@ static bool matrixPlausible(const float m[16]) {
     return (m[2]<0.f||m[6]<0.f||m[10]<0.f);
 }
 
-// FIX: reuse a static buffer instead of allocating 0x600 bytes every call.
 static uintptr_t scanMatrix(uintptr_t obj, uint32_t span) {
     if (!obj || !g_hProc) return 0;
     static std::vector<float> buf;
@@ -469,7 +470,7 @@ static bool readHealth(uintptr_t chr, float& hp, float& mhp) {
 static void findOffsets() {
     g_log.clear();
     P.detach();                       // force a fresh attempt on manual click
-    g_attachThrottled = false;        // FIX: clear the throttle so this click actually retries
+    g_attachThrottled = false;
     g_attachNextTry   = 0;
     if (!ensureProc()) {
         logLine("[FAIL] not attached — see lines above");
@@ -553,7 +554,7 @@ static Proj worldToScreen(const float m[16], float wx, float wy, float wz, float
     float w = wx*m[12]+ wy*m[13]+ wz*m[14] + m[15];
     if (w <= 0.001f) return r;
     r.sx = (sw * 0.5f) + (sw * 0.5f) * (x / w);
-    // FIX: if boxes render upside-down, flip the sign on this line.
+    // if boxes render upside-down, flip the sign on this line
     r.sy = (sh * 0.5f) - (sh * 0.5f) * (y / w);
     r.onScreen = (r.sx > -1000 && r.sx < sw + 1000 && r.sy > -1000 && r.sy < sh + 1000);
     return r;
@@ -593,7 +594,6 @@ static void drawPlayerEsp(ImDrawList* dl, float sw, float sh) {
         P.rdOpen(g_hProc, chr + OFF_CHAR_TEAM, e.team);
         e.hp = 0.f; e.mhp = 0.f; e.hasHealth = false;
         if (cfg_esp_health) e.hasHealth = readHealth(chr, e.hp, e.mhp);
-        // FIX: don't apply teamcheck to the local player (isLocal) - only to list entries.
         if (!isLocal && cfg_teamcheck && g_chain.myTeam >= 0 && e.team == g_chain.myTeam) return;
         ents.push_back(e);
     };
@@ -605,7 +605,6 @@ static void drawPlayerEsp(ImDrawList* dl, float sw, float sh) {
             pushFrom(pp, false);
         }
     }
-    // Last-resort: draw the local player if the list is empty and the user asked for it.
     if (ents.empty() && g_chain.player) pushFrom(g_chain.player, true);
 
     if (ents.empty()) return;
@@ -715,7 +714,6 @@ static void doTriggerbot() {
     if (delay < 5) delay = 5;
     g_tbNextClick = now + (DWORD)delay;
 
-    // FIX: explicit mouseData=0 (harmless now, correct if the button ever changes).
     INPUT in[2]{};
     in[0].type = INPUT_MOUSE;
     in[0].mi.dwFlags   = MOUSEEVENTF_LEFTDOWN;
@@ -1035,7 +1033,7 @@ static void Sidebar(float x, float y, float w, float h, float alpha) {
     for (int i = 0; i < kNumTabs; ++i) {
         ImGui::PushID(i);
         if (ImGui::InvisibleButton("##side", ImVec2(w-16, tabH))) {
-            if (g_selTab != i) g_selFeat = -1;   // FIX: reset selection so Find Offsets fires cleanly
+            if (g_selTab != i) g_selFeat = -1;
             g_selTab = i;
         }
         ImGui::PopID();
