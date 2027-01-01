@@ -809,8 +809,6 @@ static bool SliderFloatC(const char* id, float* v, float vmin, float vmax, const
     if (hovered || active)
         dl->AddCircleFilled(ImVec2(p.x+fillW, p.y+h*0.5f), active?7.f:5.f, IM_COL32(255,255,255,240));
 
-    // keep ImGui cursor advancing past the widget; Dummy() commits the new
-    // extent so SetCursorScreenPos never extends the window without an item.
     ImGui::SetCursorScreenPos(ImVec2(p.x, p.y + h + 2.f));
     ImGui::Dummy(ImVec2(0.f, 0.f));
     return changed;
@@ -1030,6 +1028,7 @@ static void drawMenu() {
         | ImGuiWindowFlags_NoMove);
 
     ImVec2 wp = ImGui::GetWindowPos();
+
     ImDrawList* dl = ImGui::GetWindowDrawList();
     float dt = ImGui::GetIO().DeltaTime;
 
@@ -1125,6 +1124,7 @@ int main() {
     logf("[INIT] Robrun Wraith  --  INSERT toggles menu, END quits");
 
     static bool prevMenuDown = false;
+    static bool prevOpen = false;
     MSG msg{};
     while (msg.message != WM_QUIT) {
         if (PeekMessage(&msg, nullptr, 0, 0, PM_REMOVE)) {
@@ -1139,6 +1139,15 @@ int main() {
         prevMenuDown = menuDown;
 
         if (GetAsyncKeyState(VK_END) & 0x8000) PostQuitMessage(0);
+
+        // Click-through only while the menu is CLOSED
+        if (cfg_open != prevOpen) {
+            LONG_PTR ex = GetWindowLongPtrW(g_overlayHwnd, GWL_EXSTYLE);
+            if (cfg_open) ex &= ~(LONG_PTR)(WS_EX_TRANSPARENT | WS_EX_NOACTIVATE);
+            else          ex |=  (LONG_PTR)(WS_EX_TRANSPARENT | WS_EX_NOACTIVATE);
+            SetWindowLongPtrW(g_overlayHwnd, GWL_EXSTYLE, ex);
+            prevOpen = cfg_open;
+        }
 
         updateKeyCapture();
 
