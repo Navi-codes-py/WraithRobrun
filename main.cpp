@@ -35,23 +35,19 @@ static const uint32_t OFF_GAMEMODEL_BM    = 0x50;
 static const uint32_t OFF_BM_CAMERA       = 0x360;
 static const uint32_t OFF_GAME_UPDATERS   = 0x20;
 static const uint32_t OFF_BU_CAMUPDATER   = 0x88;
-static const uint32_t OFF_BU_AIMTARGET    = 0x260;
 static const uint32_t OFF_BM_BEM          = 0x4A0;
 static const uint32_t OFF_BEM_PLAYER      = 0x88;
 static const uint32_t OFF_PLAYER_CHAR     = 0x20;
 static const uint32_t OFF_CHAR_TRANSFORM  = 0x58;
 
-// Player-list guesses — NEEDS LIVE VERIFICATION
 static const uint32_t OFF_BEM_PLAYERS_PTR = 0x90;
 static const uint32_t OFF_BEM_PLAYERS_CNT = 0x98;
 static const int      MAX_PLAYERS         = 64;
 
-// Health guesses — NEEDS LIVE VERIFICATION
 static const uint32_t OFF_CHAR_HP         = 0x100;
 static const uint32_t OFF_CHAR_MAXHP      = 0x104;
 static const uint32_t OFF_CHAR_TEAM       = 0x108;
 
-// World entity chains — NEEDS LIVE VERIFICATION
 static const uint32_t OFF_BM_CARS         = 0x4B8;
 static const uint32_t OFF_BM_VANS         = 0x4C0;
 static const uint32_t OFF_BM_HELIS        = 0x4C8;
@@ -94,15 +90,6 @@ struct Proc {
 
     void detach() { base = 0; pid = 0; }
 
-    bool alive() const {
-        if (!pid) return false;
-        HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
-        if (!h) return false;
-        DWORD code = 0; bool ok = GetExitCodeProcess(h, &code) && code == STILL_ACTIVE;
-        CloseHandle(h);
-        return ok;
-    }
-
     template<typename T> bool rdOpen(HANDLE h, uintptr_t a, T& o) const {
         if (!a || !h) return false;
         SIZE_T g = 0;
@@ -115,17 +102,30 @@ struct Proc {
 };
 
 static Proc P;
-
-// Cached handle (perf fix — no OpenProcess/CloseHandle per read)
 static HANDLE g_hProc = nullptr;
 
-static HANDLE procHandle() {
-    if (!g_hProc && P.pid) g_hProc = OpenProcess(PROCESS_VM_READ | PROCESS_QUERY_INFORMATION, FALSE, P.pid);
-    return g_hProc;
+static bool procAlive() {
+    if (!P.pid || !g_hProc) return false;
+    DWORD code = 0;
+    return GetExitCodeProcess(g_hProc, &code) && code == STILL_ACTIVE;
+}
+
+static bool ensureProc() {
+    if (!P.attach()) { g_hProc = nullptr; return false; }
+    if (!g_hProc) {
+        g_hProc = OpenProcess(PROCESS_VM_READ | PROCESS_QUERY_INFORMATION, FALSE, P.pid);
+        if (!g_hProc) return false;
+    }
+    if (!procAlive()) {
+        if (g_hProc) { CloseHandle(g_hProc); g_hProc = nullptr; }
+        P.detach();
+        return false;
+    }
+    return true;
 }
 
 template<typename T> static bool rdProc(uintptr_t a, T& o) {
-    return P.rdOpen(procHandle(), a, o);
+    return g_hProc ? P.rdOpen(g_hProc, a, o) : false;
 }
 
 static uintptr_t ptrProc(uintptr_t a) { uintptr_t v = 0; rdProc(a, v); return v; }
@@ -138,7 +138,7 @@ static HWND g_overlayHwnd = nullptr;
 static bool g_topmost = false;
 static float g_sw = 0.f, g_sh = 0.f;
 
-static bool cfg_open = false;   // starts hidden; INSERT opens it
+static bool cfg_open = false;
 
 static bool  cfg_esp        = true;
 static bool  cfg_esp_box    = true;
@@ -174,7 +174,7 @@ static float cfg_a_delay_ms = 80.0f;
 static int   config_bone    = 0;
 
 static int  cfg_waitkey   = 0;
-static bool g_waitRelease = false;   // ignore the click that started a rebind
+static bool g_waitRelease = false;
 static int  cfg_menu_key  = VK_INSERT;
 
 static std::mt19937 g_rng(GetTickCount64() ^ (uintptr_t)&g_log);
@@ -202,8 +202,8 @@ static void copyLogToClipboard() {
     HGLOBAL h = GlobalAlloc(GMEM_MOVEABLE, out.size() + 1);
     if (h) {
         void* dst = GlobalLock(h);
-        if (dst) { memcpy(dst, out.c_str(), out.size() + 1); GlobalUnlock(h); }
-        SetClipboardData(CF_TEXT, h);
+        if (dst) { memcpy(dst, out.c_str(), out.size() + 1); GlobalUnlock(h); SetClipboardData(CF_TEXT, h); }
+        else GlobalFree(h);
     }
     CloseClipboard();
 }
@@ -237,17 +237,17 @@ static bool keyDown(int vk) { return vk && (GetAsyncKeyState(vk) & 0x8000) != 0;
 // ============================ OFFSET RESOLVER ===============================
 struct Report {
     int found = 0, guessed = 0, failed = 0;
-    bool ok(const char* n, uintptr_t v) {
+    void ok(const char* n, uintptr_t v) {
         char b[256]; snprintf(b, sizeof(b), "[OK]   %-24s 0x%llX", n, (unsigned long long)v);
-        logf(b); ++found; return true;
+        logf(b); ++found;
     }
-    bool guess(const char* n, uintptr_t v) {
+    void guess(const char* n, uintptr_t v) {
         char b[256]; snprintf(b, sizeof(b), "[WARN] %-24s 0x%llX (sig)", n, (unsigned long long)v);
-        logf(b); ++guessed; return true;
+        logf(b); ++guessed;
     }
-    bool fail(const char* n, const char* w) {
+    void fail(const char* n, const char* w) {
         char b[256]; snprintf(b, sizeof(b), "[FAIL] %-24s %s", n, w);
-        logf(b); ++failed; return true;
+        logf(b); ++failed;
     }
 };
 
@@ -258,12 +258,10 @@ static bool matrixPlausible(const float m[16]) {
 }
 
 static uintptr_t scanMatrix(uintptr_t obj, uint32_t span) {
-    if (!obj || !P.pid) return 0;
-    HANDLE h = procHandle();
-    if (!h) return 0;
+    if (!obj || !g_hProc) return 0;
     std::vector<float> buf(span / sizeof(float));
     SIZE_T g = 0;
-    if (!g_ntRead || g_ntRead(h, (PVOID)obj, buf.data(), span, &g) != 0 || g < 64) return 0;
+    if (!g_ntRead || g_ntRead(g_hProc, (PVOID)obj, buf.data(), span, &g) != 0 || g < 64) return 0;
     int n = (int)(g / sizeof(float));
     for (int i = 0; i + 16 <= n; ++i) {
         float m[16]; memcpy(m, &buf[i], sizeof(m));
@@ -282,7 +280,7 @@ static Chain g_chain;
 static int   g_chainCountdown = 0;
 
 static void refreshChain() {
-    if (g_chainCountdown-- > 0 && g_chain.tf) return;
+    if (g_chainCountdown > 0 && g_chain.tf) { --g_chainCountdown; return; }
     g_chainCountdown = 10 + (int)(g_rng() % 11);
 
     uintptr_t gom  = ptrProc(P.base + GOM_RVA);
@@ -303,7 +301,6 @@ static void refreshChain() {
     g_chain = { bm, bem, pl, chr, tf, team };
 }
 
-// Read health, tolerating either float or int storage
 static bool readHealth(uintptr_t chr, float& hp, float& mhp) {
     if (!chr) return false;
     float f1=0.f, f2=0.f;
@@ -322,7 +319,7 @@ static bool readHealth(uintptr_t chr, float& hp, float& mhp) {
 
 static void findOffsets() {
     g_log.clear();
-    if (!P.attach()) { logf("[FAIL] process not found - is ROB RUN.exe running?"); return; }
+    if (!ensureProc()) { logf("[FAIL] process not found - is ROB RUN.exe running?"); return; }
     Report R;
 
     uintptr_t gom  = ptrProc(P.base + GOM_RVA);
@@ -412,22 +409,18 @@ static void invalidatePlayerBox() { g_lastPlayerBox = Box{}; }
 
 // ============================ ESP ===========================================
 static void drawPlayerEsp(ImDrawList* dl, float sw, float sh) {
-    if (!cfg_esp || !g_camMatrix) { invalidatePlayerBox(); return; }
+    g_lastPlayerBox.valid = false;
+    if (!cfg_esp || !g_camMatrix) return;
     if ((g_rng() % 16) == 0) return;
 
     refreshChain();
-    if (!g_chain.bm) { invalidatePlayerBox(); return; }
-
-    HANDLE h = procHandle();
-    if (!h) { invalidatePlayerBox(); return; }
+    if (!g_chain.bm || !g_hProc) return;
     float m[16];
-    if (!P.rdOpen(h, g_camMatrix, m)) { invalidatePlayerBox(); return; }
-
-    g_lastPlayerBox.valid = false;
+    if (!P.rdOpen(g_hProc, g_camMatrix, m)) return;
 
     uintptr_t plist = 0; int pcount = 0;
-    if (!P.rdOpen(h, g_chain.bem + OFF_BEM_PLAYERS_PTR, plist) ||
-        !P.rdOpen(h, g_chain.bem + OFF_BEM_PLAYERS_CNT, pcount) ||
+    if (!P.rdOpen(g_hProc, g_chain.bem + OFF_BEM_PLAYERS_PTR, plist) ||
+        !P.rdOpen(g_hProc, g_chain.bem + OFF_BEM_PLAYERS_CNT, pcount) ||
         !plist || pcount <= 0 || pcount > MAX_PLAYERS) { plist = 0; pcount = 0; }
 
     struct Ent { float pos[3]; uintptr_t chr; int team; };
@@ -440,9 +433,9 @@ static void drawPlayerEsp(ImDrawList* dl, float sw, float sh) {
         uintptr_t tf = ptrProc(chr + OFF_CHAR_TRANSFORM);
         if (!tf) return;
         Ent e{};
-        if (!P.rdOpen(h, tf + 0x10, e.pos)) return;
+        if (!P.rdOpen(g_hProc, tf + 0x10, e.pos)) return;
         e.chr = chr; e.team = -1;
-        P.rdOpen(h, chr + OFF_CHAR_TEAM, e.team);
+        P.rdOpen(g_hProc, chr + OFF_CHAR_TEAM, e.team);
         if (cfg_teamcheck && !isLocal && g_chain.myTeam >= 0 && e.team == g_chain.myTeam) return;
         ents.push_back(e);
     };
@@ -455,7 +448,6 @@ static void drawPlayerEsp(ImDrawList* dl, float sw, float sh) {
         }
     }
     if (ents.empty() && g_chain.player) pushFrom(g_chain.player, false);
-
     if (ents.empty()) return;
 
     float bestDist = 1e9f;
@@ -501,11 +493,9 @@ static void drawPlayerEsp(ImDrawList* dl, float sw, float sh) {
 static void drawWorldEsp(ImDrawList* dl, float sw, float sh) {
     if (!cfg_w_esp || !g_camMatrix) return;
     refreshChain();
-    if (!g_chain.bm) return;
-    HANDLE h = procHandle();
-    if (!h) return;
+    if (!g_chain.bm || !g_hProc) return;
     float m[16];
-    if (!P.rdOpen(h, g_camMatrix, m)) return;
+    if (!P.rdOpen(g_hProc, g_camMatrix, m)) return;
 
     struct Arr { uint32_t off; bool on; const char* name; uint32_t col; };
     Arr arrs[3] = {
@@ -523,7 +513,7 @@ static void drawWorldEsp(ImDrawList* dl, float sw, float sh) {
             uintptr_t tf = ptrProc(ent + OFF_VEHICLE_TF);
             if (!tf) continue;
             float pos[3]{};
-            if (!P.rdOpen(h, tf + 0x10, pos)) continue;
+            if (!P.rdOpen(g_hProc, tf + 0x10, pos)) continue;
             if (std::fabs(pos[2]) > cfg_w_dist) continue;
             Proj p = worldToScreen(m, pos[0], pos[1], pos[2], sw, sh);
             if (!p.onScreen) continue;
@@ -623,6 +613,7 @@ static HWND findGameWindow() {
 
 static void updateTopmost() {
     if (!g_overlayHwnd) return;
+    if (g_gameHwnd && !IsWindow(g_gameHwnd)) g_gameHwnd = nullptr;
     if (!g_gameHwnd) g_gameHwnd = findGameWindow();
     bool shouldBe = (g_gameHwnd && GetForegroundWindow() == g_gameHwnd) || cfg_open;
     if (shouldBe == g_topmost) return;
@@ -633,6 +624,7 @@ static void updateTopmost() {
 
 static void updateBounds() {
     if (!g_overlayHwnd) return;
+    if (g_gameHwnd && !IsWindow(g_gameHwnd)) g_gameHwnd = nullptr;
     if (!g_gameHwnd) g_gameHwnd = findGameWindow();
     if (!g_gameHwnd) return;
     RECT rc{};
@@ -771,7 +763,6 @@ static void ApplyWraithTheme() {
 static void updateKeyCapture() {
     if (!cfg_waitkey) return;
 
-    // Ignore the mouse click that opened the capture
     if (g_waitRelease) {
         bool anyDown = keyDown(VK_LBUTTON) || keyDown(VK_RBUTTON) || keyDown(VK_MBUTTON);
         if (anyDown) return;
@@ -808,10 +799,11 @@ static void PillToggle(const char* id, float w, float h, bool* v) {
     dl->AddCircleFilled(ImVec2(tx, p.y+h*0.5f), r, IM_COL32(255,255,255,255));
 }
 
+// Cursor is advanced by InvisibleButton's own item rect — no trailing SetCursorScreenPos.
 static bool SliderFloatC(const char* id, float* v, float vmin, float vmax, const char* fmt, float w) {
+    if (w <= 0.f) w = 120.f;
     ImDrawList* dl = ImGui::GetWindowDrawList();
     ImVec2 p = ImGui::GetCursorScreenPos();
-    if (w <= 0.f) w = 200.f;
     float h = 34.f;
     bool changed = ImGui::InvisibleButton(id, ImVec2(w,h), ImGuiButtonFlags_MouseButtonLeft);
     bool active  = ImGui::IsItemActive();
@@ -845,7 +837,6 @@ static bool SliderFloatC(const char* id, float* v, float vmin, float vmax, const
     if (hovered || active)
         dl->AddCircleFilled(ImVec2(p.x+fillW, p.y+h*0.5f), active ? 7.f : 5.f, IM_COL32(255,255,255,240));
 
-    ImGui::SetCursorScreenPos(ImVec2(p.x, p.y + h + 10.f));
     return changed;
 }
 
@@ -882,16 +873,18 @@ static void Sidebar(float x, float y, float w, float h, float alpha) {
         ImGui::PushID(i);
         if (ImGui::InvisibleButton("##side", ImVec2(w-16, tabH))) g_selTab = i;
         ImGui::PopID();
-        ImVec4 inside(x+22, top+i*tabH+14, x+w-20, top+i*tabH+tabH-14);
-        bool act = i == g_selTab;
-        dl->AddText(ImVec2(inside.x, inside.y),
-                    act ? colA(IM_COL32(255,255,255,255), alpha) : colA(IM_COL32(85,85,90,255), alpha), kTabs[i]);
-        dl->AddText(ImVec2(inside.x, inside.y+18),
-                    act ? colA(IM_COL32(200,180,240,220), alpha) : colA(IM_COL32(55,55,60,255), alpha), kTabSubs[i]);
+        float ry = top + i*tabH;
+        if (ry + tabH <= y + h) {
+            ImVec4 inside(x+22, ry+14, x+w-20, ry+tabH-14);
+            bool act = i == g_selTab;
+            dl->AddText(ImVec2(inside.x, inside.y),
+                        act ? colA(IM_COL32(255,255,255,255), alpha) : colA(IM_COL32(85,85,90,255), alpha), kTabs[i]);
+            dl->AddText(ImVec2(inside.x, inside.y+18),
+                        act ? colA(IM_COL32(200,180,240,220), alpha) : colA(IM_COL32(55,55,60,255), alpha), kTabSubs[i]);
+        }
     }
     ImGui::PopStyleVar();
 
-    // Grow parent bounds to cover what we just drew with absolute cursor moves
     ImGui::SetCursorScreenPos(ImVec2(x, y));
     ImGui::Dummy(ImVec2(w, h));
 }
@@ -904,7 +897,6 @@ static void ModuleRow(float x, float y, float w, float h, const char* title, con
     char idb[32]; snprintf(idb, sizeof(idb), "row%d", idx);
     ImGuiID rid = ImGui::GetID(idb);
 
-    // Row button only covers the LEFT area so it never steals the pill click
     ImGui::SetCursorScreenPos(ImVec2(x, y));
     if (ImGui::InvisibleButton(idb, ImVec2(w - 70.f, h))) g_selFeat = idx;
     bool hovered = ImGui::IsItemHovered();
@@ -928,13 +920,9 @@ static void ModuleRow(float x, float y, float w, float h, const char* title, con
         ImGui::SetCursorScreenPos(ImVec2(x+w-56, y+h*0.5f-10.f));
         char tid[32]; snprintf(tid, sizeof(tid), "tg%d", idx);
         PillToggle(tid, 40.f, 20.f, v);
-    } else {
-        const char* b = "-";
-        ImVec2 tsz = ImGui::CalcTextSize(b);
-        dl->AddRectFilled(ImVec2(x+w-14-tsz.x-16, y+16), ImVec2(x+w-14, y+h-16),
-                          IM_COL32(34,34,38,255), 8.f);
-        dl->AddText(ImVec2(x+w-14-tsz.x-8, y+22), IM_COL32(150,150,156,255), b);
     }
+    ImGui::SetCursorScreenPos(ImVec2(x, y));
+    ImGui::Dummy(ImVec2(w, h));
 }
 
 static void ValueRow(float x, float y, float w, float h, const char* title, const char* desc,
@@ -965,9 +953,14 @@ static void ValueRow(float x, float y, float w, float h, const char* title, cons
                       IM_COL32(34,34,38,255), 8.f);
     dl->AddText(ImVec2(x+w-14-tsz.x-8, y+22),
                 isActive ? IM_COL32(190,140,255,255) : IM_COL32(150,150,156,255), val);
+
+    ImGui::SetCursorScreenPos(ImVec2(x, y));
+    ImGui::Dummy(ImVec2(w, h));
 }
 
 // ============================ CENTER ========================================
+static int g_prevSelFeat = -1;
+
 static void Center(float x, float y, float w, float h) {
     ImDrawList* dl = ImGui::GetWindowDrawList();
     dl->AddRectFilled(ImVec2(x,y), ImVec2(x+w,y+h), IM_COL32(20,20,22,255), 16.f);
@@ -984,42 +977,41 @@ static void Center(float x, float y, float w, float h) {
 
     int idx = 0;
     auto row = [&](const char* t, const char* d, bool* v, bool act) {
-        if (ry + rh > bottom) { ry += rh + 8.f; ++idx; return; }
-        ModuleRow(rx, ry, rw, rh, t, d, v, g_selTab*100 + idx, act);
+        if (ry + rh <= bottom) ModuleRow(rx, ry, rw, rh, t, d, v, g_selTab*100 + idx, act);
         ry += rh + 8.f; ++idx;
     };
     switch (g_selTab) {
         case 0:
-            row("Aimbot",     "smooth aim on key",       &cfg_aim,      g_selFeat == 0);
-            row("Triggerbot", "auto-fire on target",     &cfg_tb,       g_selFeat == 1);
-            row("Humanize",   "randomized delay+jitter", &cfg_humanize, g_selFeat == 2);
-            row("FOV Circle", "draw aim fov",            &cfg_fovdraw,  g_selFeat == 3);
+            row("Aimbot",     "smooth aim on key",       &cfg_aim,      g_selFeat == g_selTab*100+0);
+            row("Triggerbot", "auto-fire on target",     &cfg_tb,       g_selFeat == g_selTab*100+1);
+            row("Humanize",   "randomized delay+jitter", &cfg_humanize, g_selFeat == g_selTab*100+2);
+            row("FOV Circle", "draw aim fov",            &cfg_fovdraw,  g_selFeat == g_selTab*100+3);
             break;
         case 1:
-            row("Enable ESP", "master toggle",           &cfg_esp,       g_selFeat == 0);
-            row("Box",        "bounding box",            &cfg_esp_box,   g_selFeat == 1);
-            row("Health",     "hp bar from character",   &cfg_esp_health,g_selFeat == 2);
-            row("Name",       "PLAYER label",            &cfg_esp_name,  g_selFeat == 3);
-            row("Distance",   "meters below box",        &cfg_esp_dist,  g_selFeat == 4);
-            row("Team Check", "skip teammates",          &cfg_teamcheck, g_selFeat == 5);
-            row("Show Self",  "draw local player",       &cfg_esp_self,  g_selFeat == 6);
+            row("Enable ESP", "master toggle",           &cfg_esp,       g_selFeat == g_selTab*100+0);
+            row("Box",        "bounding box",            &cfg_esp_box,   g_selFeat == g_selTab*100+1);
+            row("Health",     "hp bar from character",   &cfg_esp_health,g_selFeat == g_selTab*100+2);
+            row("Name",       "PLAYER label",            &cfg_esp_name,  g_selFeat == g_selTab*100+3);
+            row("Distance",   "meters below box",        &cfg_esp_dist,  g_selFeat == g_selTab*100+4);
+            row("Team Check", "skip teammates",          &cfg_teamcheck, g_selFeat == g_selTab*100+5);
+            row("Show Self",  "draw local player",       &cfg_esp_self,  g_selFeat == g_selTab*100+6);
             break;
         case 2:
-            row("World ESP", "master toggle",  &cfg_w_esp,   g_selFeat == 0);
-            row("Cars",      "vehicle array",  &cfg_w_cars,  g_selFeat == 1);
-            row("Vans",      "vehicle array",  &cfg_w_vans,  g_selFeat == 2);
-            row("Helis",     "vehicle array",  &cfg_w_helis, g_selFeat == 3);
+            row("World ESP", "master toggle",  &cfg_w_esp,   g_selFeat == g_selTab*100+0);
+            row("Cars",      "vehicle array",  &cfg_w_cars,  g_selFeat == g_selTab*100+1);
+            row("Vans",      "vehicle array",  &cfg_w_vans,  g_selFeat == g_selTab*100+2);
+            row("Helis",     "vehicle array",  &cfg_w_helis, g_selFeat == g_selTab*100+3);
             break;
         case 3:
-            row("Triggerbot key", "bind key", nullptr, false);
-            row("Aimbot key",     "bind key", nullptr, false);
-            row("Menu key",       "toggle ui", nullptr, false);
+            row("Triggerbot key", "bind key", nullptr, g_selFeat == g_selTab*100+0);
+            row("Aimbot key",     "bind key", nullptr, g_selFeat == g_selTab*100+1);
+            row("Menu key",       "toggle ui", nullptr, g_selFeat == g_selTab*100+2);
             break;
         case 4: {
-            int before = g_selFeat;
             int fidx = g_selTab*100 + idx;
             row("Find Offsets", "scan live chain", nullptr, g_selFeat == fidx);
-            if (g_selFeat == fidx && before != fidx) findOffsets();
+            bool clicked = (g_selFeat == fidx && g_prevSelFeat != fidx);
+            if (clicked) findOffsets();
 
             int cidx = g_selTab*100 + idx;
             if (ry + rh <= bottom) {
@@ -1036,8 +1028,8 @@ static void Center(float x, float y, float w, float h) {
             break;
         }
     }
+    g_prevSelFeat = g_selFeat;
 
-    // Grow parent bounds for the absolute cursor moves above
     ImGui::SetCursorScreenPos(ImVec2(x, y));
     ImGui::Dummy(ImVec2(w, h));
 }
@@ -1053,8 +1045,14 @@ static void Right(float x, float y, float w, float h) {
     dl->AddText(ImVec2(x+16, y+14), IM_COL32(130,138,152,255), "Settings");
 
     float sw_ = w - 28.f;
+    if (sw_ < 40.f) sw_ = 40.f;
+
+    // Bounded child so the settings block can never exceed topH.
     ImGui::SetCursorScreenPos(ImVec2(x+14, y+44));
-    ImGui::BeginGroup();
+    float childH = topH - 54.f;
+    if (childH < 40.f) childH = 40.f;
+    ImGui::BeginChild("##settings", ImVec2(sw_, childH), false,
+                      ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoBackground);
     switch (g_selTab) {
         case 0:
             ImGui::TextUnformatted("Smooth");    SliderFloatC("##smooth", &cfg_smooth, 0.05f, 1.f, "%.2f", sw_);
@@ -1081,23 +1079,31 @@ static void Right(float x, float y, float w, float h) {
             break;
         case 4: {
             float bw2 = (sw_ - 8.f) * 0.5f;
+            if (bw2 < 30.f) bw2 = 30.f;
             if (ImGui::Button("Find All Offsets", ImVec2(bw2, 30))) findOffsets();
             ImGui::SameLine();
             if (ImGui::Button("Copy", ImVec2(bw2, 30))) copyLogToClipboard();
 
-            float logH = topH - 110.f; if (logH < 40.f) logH = 40.f;
-            ImGui::BeginChild("log", ImVec2(0, logH), true);
+            float logH = childH - 42.f; if (logH < 30.f) logH = 30.f;
+            ImGui::BeginChild("##log", ImVec2(0, logH), false,
+                              ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoBackground);
             for (auto& l : g_log) ImGui::TextUnformatted(l.c_str());
+            ImGui::Dummy(ImVec2(0, 1));   // grow child to last line
             ImGui::EndChild();
             break;
         }
     }
-    ImGui::EndGroup();
+    ImGui::Dummy(ImVec2(1, 1));       // grow settings child
+    ImGui::EndChild();
 
+    // Bottom bone card — bounded.
     dl->AddRectFilled(ImVec2(x,botY), ImVec2(x+w,botY+botH), IM_COL32(20,20,22,255), 16.f);
     dl->AddRect(ImVec2(x,botY), ImVec2(x+w,botY+botH), IM_COL32(34,34,37,255), 16.f);
     dl->AddText(ImVec2(x+16, botY+14), IM_COL32(130,138,152,255), "Target Bone");
     float bw = (w-28-16)/3.f, bh = 46.f, by = botY+46;
+    if (bw < 20.f) bw = 20.f;
+    if (bh > botH - 46.f) bh = botH - 46.f;
+    if (bh < 20.f) bh = 20.f;
     const char* names[3] = { "Head", "Chest", "Feet" };
     for (int i = 0; i < 3; ++i) {
         ImGui::PushID(i+50);
@@ -1111,7 +1117,6 @@ static void Right(float x, float y, float w, float h) {
         ImGui::PopID();
     }
 
-    // Grow parent bounds for the absolute cursor moves above
     ImGui::SetCursorScreenPos(ImVec2(x, y));
     ImGui::Dummy(ImVec2(w, h));
 }
@@ -1129,7 +1134,7 @@ static void drawMenu() {
     ImDrawList* dl = ImGui::GetWindowDrawList();
     float dt = ImGui::GetIO().DeltaTime;
 
-    float alpha = animLerp(ImGui::GetID("##menuopen"), cfg_open ? 1.f : 0.f, 14.f, dt);
+    float alpha = animLerp(ImGui::GetID("##menuopen"), 1.f, 14.f, dt);
 
     dl->AddRectFilled(ImVec2(wp.x, wp.y), ImVec2(wp.x+W, wp.y+H), colA(IM_COL32(14,14,16,255), alpha), 24.f);
     dl->AddRect(ImVec2(wp.x, wp.y), ImVec2(wp.x+W, wp.y+H), colA(IM_COL32(34,34,37,255), alpha), 24.f, 0, 1.f);
@@ -1142,12 +1147,14 @@ static void drawMenu() {
     Center (wp.x+pad*2+sideW, wp.y+pad*2, centerW, H-pad*3);
     Right  (wp.x+pad*3+sideW+centerW, wp.y+pad*2, rightW, H-pad*3);
 
+    ImGui::SetCursorScreenPos(wp);
+    ImGui::Dummy(ImVec2(W, H + 64.f));
+
     ImGui::End();
 }
 
 // ============================ WINDOW PROC ===================================
 static LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wp, LPARAM lp) {
-    // Guard: messages arrive during CreateWindowExW before the ImGui context exists
     if (ImGui::GetCurrentContext() && ImGui_ImplWin32_WndProcHandler(hWnd, msg, wp, lp)) return true;
     switch (msg) {
         case WM_DESTROY: PostQuitMessage(0); return 0;
@@ -1191,7 +1198,7 @@ int main() {
     ID3D11Device* dev = nullptr; ID3D11DeviceContext* ctx = nullptr;
     IDXGISwapChain* sc = nullptr;
     DXGI_SWAP_CHAIN_DESC sd{};
-    sd.BufferCount = 1;                 // DISCARD requires 1 buffer
+    sd.BufferCount = 1;
     sd.BufferDesc.Width = sw; sd.BufferDesc.Height = sh;
     sd.BufferDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
     sd.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
@@ -1218,7 +1225,7 @@ int main() {
     ImGui_ImplDX11_Init(dev, ctx);
     makeGengarTexture(dev);
 
-    if (P.attach()) g_gameHwnd = findGameWindow();
+    if (ensureProc()) g_gameHwnd = findGameWindow();
     logf("[INIT] Robrun Wraith  --  INSERT toggles menu, END quits");
 
     static bool prevMenuDown = false;
@@ -1233,12 +1240,14 @@ int main() {
         ImGui::NewFrame();
 
         bool menuDown = (GetAsyncKeyState(cfg_menu_key) & 0x8000) != 0;
-        if (menuDown && !prevMenuDown) cfg_open = !cfg_open;
+        if (menuDown && !prevMenuDown) {
+            cfg_open = !cfg_open;
+            if (!cfg_open) { cfg_waitkey = 0; g_waitRelease = false; }
+        }
         prevMenuDown = menuDown;
 
         if (GetAsyncKeyState(VK_END) & 0x8000) PostQuitMessage(0);
 
-        // Click-through only while the menu is CLOSED
         if (cfg_open != prevOpen) {
             LONG_PTR ex = GetWindowLongPtrW(g_overlayHwnd, GWL_EXSTYLE);
             if (cfg_open) ex &= ~(LONG_PTR)(WS_EX_TRANSPARENT | WS_EX_NOACTIVATE);
@@ -1249,15 +1258,18 @@ int main() {
 
         updateKeyCapture();
 
-        if (P.attach()) { updateBounds(); updateTopmost(); }
+        bool pAlive = ensureProc();
+        if (pAlive) { updateBounds(); updateTopmost(); }
 
         ImDrawList* dl = ImGui::GetBackgroundDrawList();
-        if (P.alive()) {
+        if (pAlive) {
             drawPlayerEsp(dl, g_sw, g_sh);
             drawWorldEsp(dl, g_sw, g_sh);
             drawFov(dl, g_sw, g_sh);
             doTriggerbot();
             doSmoothAimbot();
+        } else {
+            invalidatePlayerBox();
         }
 
         if (cfg_open) drawMenu();
