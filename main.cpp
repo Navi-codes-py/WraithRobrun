@@ -32,7 +32,7 @@ static void logLine(const char* s);
 
 extern IMGUI_IMPL_API LRESULT ImGui_ImplWin32_WndProcHandler(HWND, UINT, WPARAM, LPARAM);
 
-// ============================ OFFSETS (build 27754565) ======================
+// ============================ OFFSETS =======================================
 static const uint32_t GOM_RVA             = 0x2277BB8;
 static const uint32_t OFF_UNITYENTRY_GAME = 0x28;
 static const uint32_t OFF_GAME_GAMEMODEL  = 0xD0;
@@ -74,28 +74,55 @@ static HANDLE g_hProc = nullptr;
 static bool  g_attachThrottled = false;
 static DWORD g_attachNextTry   = 0;
 
-// Accept any plausible exe name for the title (launcher, shipping, plain).
-static bool isGameExe(const wchar_t* name) {
-    if (!name || !*name) return false;
-    if (_wcsicmp(name, L"ROB RUN.exe") == 0) return true;
-    if (_wcsicmp(name, L"RobRun.exe") == 0) return true;
-    if (_wcsicmp(name, L"RobRun-Win64-Shipping.exe") == 0) return true;
-    if (_wcsicmp(name, L"ROBRUN-Win64-Shipping.exe") == 0) return true;
-    if (_wcsicmp(name, L"ROB RUN-Win64-Shipping.exe") == 0) return true;
-    // fallback: contains "rob" and ends with .exe, not a helper/anticheat binary
-    size_t len = wcslen(name);
-    if (len > 4 && _wcsicmp(name + len - 4, L".exe") == 0) {
-        if (wcsstr(name, L"Rob") || wcsstr(name, L"ROB")) {
-            if (wcsstr(name, L"EAC") || wcsstr(name, L"EasyAntiCheat")) return false;
-            return true;
+// Main module base for a pid: gives the scan a real starting point even when
+// EnumProcessModulesEx hands us nothing.
+static uintptr_t mainModuleBase(DWORD pid) {
+    uintptr_t b = 0;
+    HANDLE s = CreateToolhelp32Snapshot(TH32CS_SNAPMODULE | TH32CS_SNAPMODULE32, pid);
+    if (s == INVALID_HANDLE_VALUE) return 0;
+    MODULEENTRY32W me{ sizeof(me) };
+    if (Module32FirstW(s, &me)) b = (uintptr_t)me.modBaseAddr;
+    CloseHandle(s);
+    return b;
+}
+
+// Is GameAssembly.dll loaded in this process?  That is the IL2CPP marker.
+static bool hasGameAssembly(DWORD pid, uintptr_t* outBase = nullptr) {
+    HANDLE h = OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ, FALSE, pid);
+    if (!h) h = OpenProcess(PROCESS_VM_READ | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    if (!h) return false;
+    bool found = false;
+    HMODULE mods[1024]; DWORD need = 0;
+    if (EnumProcessModulesEx(h, mods, sizeof(mods), &need, LIST_MODULES_ALL)) {
+        int n = (int)(need / sizeof(HMODULE));
+        if (n > (int)(sizeof(mods)/sizeof(HMODULE))) n = (int)(sizeof(mods)/sizeof(HMODULE));
+        for (int i = 0; i < n; ++i) {
+            wchar_t nm[MAX_PATH]{};
+            if (GetModuleBaseNameW(h, mods[i], nm, MAX_PATH) &&
+                _wcsicmp(nm, L"GameAssembly.dll") == 0) {
+                if (outBase) *outBase = (uintptr_t)mods[i];
+                found = true; break;
+            }
         }
     }
+    CloseHandle(h);
+    return found;
+}
+
+// Cheap name fast-path: robrun variants (launcher included), Shipping build, etc.
+static bool looksLikeGame(const wchar_t* name) {
+    if (!name || !*name) return false;
+    if (wcsstr(name, L"CrashHandler")) return false;
+    if (wcsstr(name, L"Shipping")) return true;
+    if (wcsstr(name, L"robrun") || wcsstr(name, L"rob run") || wcsstr(name, L"rob-run")) return true;
+    if (wcsstr(name, L"ROB") && wcsstr(name, L"RUN")) return true;
     return false;
 }
 
 struct Proc {
-    uintptr_t base = 0;
-    DWORD pid = 0;
+    uintptr_t base   = 0;
+    uintptr_t g_base = 0;
+    DWORD     pid    = 0;
 
     template<typename T> bool rdOpen(HANDLE h, uintptr_t a, T& o) const {
         if (!a || !h) return false;
@@ -108,28 +135,60 @@ struct Proc {
     }
 
     bool attach() {
-        if (base && g_hProc) return true;
-        pid = 0; base = 0;
+        if (g_base && g_hProc) return true;
+        pid = 0; base = 0; g_base = 0;
         if (g_hProc) { CloseHandle(g_hProc); g_hProc = nullptr; }
 
-        // ---- find pid; report every candidate so the exe name is visible ----
+        // ---- 1) Name fast-path, confirmed by GameAssembly.dll ----
         HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
         if (snap == INVALID_HANDLE_VALUE) return false;
         PROCESSENTRY32W pe{ sizeof(pe) };
+        DWORD bestPid = 0;
+
         for (BOOL ok = Process32FirstW(snap, &pe); ok; ok = Process32NextW(snap, &pe)) {
-            if (isGameExe(pe.szExeFile)) {
-                char d[160];
-                snprintf(d, sizeof(d), "[DBG] process candidate: %ls pid=%lu",
-                         pe.szExeFile, pe.th32ProcessID);
-                logLine(d);
-                if (!pid) pid = pe.th32ProcessID;
+            if (!looksLikeGame(pe.szExeFile)) continue;
+            uintptr_t gb = 0;
+            bool hasGa = hasGameAssembly(pe.th32ProcessID, &gb);
+            char d[192];
+            snprintf(d, sizeof(d), "[DBG] name-match %ls pid=%lu GameAssembly=%s",
+                     pe.szExeFile, pe.th32ProcessID, hasGa ? "yes" : "no");
+            logLine(d);
+            if (hasGa) { bestPid = pe.th32ProcessID; break; }
+        }
+
+        // ---- 2) No confirmed name match: sweep everything for GameAssembly.dll ----
+        if (!bestPid) {
+            for (BOOL ok = Process32FirstW(snap, &pe); ok; ok = Process32NextW(snap, &pe)) {
+                if (pe.th32ProcessID == 0) continue;
+                uintptr_t gb = 0;
+                if (hasGameAssembly(pe.th32ProcessID, &gb)) {
+                    char d[192];
+                    snprintf(d, sizeof(d), "[DBG] GameAssembly.dll in: %ls pid=%lu base=0x%llX",
+                             pe.szExeFile, pe.th32ProcessID, (unsigned long long)gb);
+                    logLine(d);
+                    bestPid = pe.th32ProcessID;
+                    break;
+                }
+            }
+        }
+
+        // ---- 3) Still nothing: dump exes so we can see the real name ----
+        if (!bestPid) {
+            logLine("[DBG] no IL2CPP process found - all exes:");
+            for (BOOL ok = Process32FirstW(snap, &pe); ok; ok = Process32NextW(snap, &pe)) {
+                size_t len = wcslen(pe.szExeFile);
+                if (len > 4 && _wcsicmp(pe.szExeFile + len - 4, L".exe") == 0) {
+                    char d[128];
+                    snprintf(d, sizeof(d), "[DBG]   %ls pid=%lu",
+                             pe.szExeFile, pe.th32ProcessID);
+                    logLine(d);
+                }
             }
         }
         CloseHandle(snap);
-        if (!pid) {
-            logLine("[FAIL] no matching game process (check exe name)");
-            return false;
-        }
+
+        pid = bestPid;
+        if (!pid) { logLine("[FAIL] no IL2CPP process"); return false; }
 
         // ---- open with the strongest rights first ----
         g_hProc = OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ, FALSE, pid);
@@ -152,7 +211,7 @@ struct Proc {
         g_base = 0;
 
         // (A) Enumerate modules. Needs PROCESS_QUERY_INFORMATION, not just VM_READ.
-        uintptr_t imageBase = 0;
+        uintptr_t imageBase = mainModuleBase(pid);   // seed for the scan below
         {
             HMODULE mods[1024]; DWORD need = 0;
             BOOL okEnum = EnumProcessModulesEx(g_hProc, mods, sizeof(mods), &need, LIST_MODULES_ALL);
@@ -182,10 +241,10 @@ struct Proc {
         }
 
         // (B) Scan committed image pages for the il2cpp PE if the module list
-        //     didn't hand it to us. Walks the whole user address space and counts
-        //     each recognition stage so a miss is diagnosable.
+        //     didn't hand it to us. Counts each recognition stage so a miss is
+        //     diagnosable instead of just "not found".
         if (!g_base) {
-            uintptr_t addr = imageBase ? imageBase : 0;
+            uintptr_t addr = imageBase;
             int scans = 0, mzHits = 0, peHits = 0, expHits = 0, il2cppHits = 0;
             MEMORY_BASIC_INFORMATION mbi{};
             while (VirtualQueryEx(g_hProc, (LPCVOID)addr, &mbi, sizeof(mbi))) {
@@ -206,11 +265,10 @@ struct Proc {
                             uint32_t sig = 0; rdOpen(g_hProc, nt, sig);
                             if (sig == 0x00004550) {
                                 ++peHits;
-                                // PE32+ optional header: DataDirectory[0] export, nt+0x18+0x70.
                                 uint32_t expRva = 0, expSize = 0;
                                 rdOpen(g_hProc, nt + 0x18 + 0x70, expRva);
                                 rdOpen(g_hProc, nt + 0x18 + 0x74, expSize);
-                                bool hasIl2cpp = false;
+                                bool hasIl2 = false;
                                 if (expRva && expSize) {
                                     ++expHits;
                                     uintptr_t exp = (uintptr_t)mbi.BaseAddress + expRva;
@@ -223,18 +281,18 @@ struct Proc {
                                         if (!nameRva) continue;
                                         char nbuf[64]{};
                                         SIZE_T g = 0;
-                                        bool ok = g_ntRead
+                                        bool okR = g_ntRead
                                             ? (g_ntRead(g_hProc, (PVOID)((uintptr_t)mbi.BaseAddress + nameRva),
                                                         nbuf, sizeof(nbuf) - 1, &g) == 0)
                                             : (ReadProcessMemory(g_hProc,
                                                         (LPCVOID)((uintptr_t)mbi.BaseAddress + nameRva),
                                                         nbuf, sizeof(nbuf) - 1, &g) != 0);
-                                        if (!ok) continue;
-                                        if (strncmp(nbuf, "il2cpp_", 7) == 0) { hasIl2cpp = true; break; }
-                                        if (strncmp(nbuf, "il2cpp", 6) == 0) { hasIl2cpp = true; break; }
+                                        if (!okR) continue;
+                                        if (strncmp(nbuf, "il2cpp_", 7) == 0) { hasIl2 = true; break; }
+                                        if (strncmp(nbuf, "il2cpp", 6) == 0)  { hasIl2 = true; break; }
                                     }
                                 }
-                                if (hasIl2cpp) {
+                                if (hasIl2) {
                                     g_base = (uintptr_t)mbi.BaseAddress;
                                     ++il2cppHits;
                                     char d[160];
@@ -262,7 +320,7 @@ struct Proc {
             char b[220];
             snprintf(b, sizeof(b),
                      "[FAIL] base=0: il2cpp image not found "
-                     "(enum + scan both empty - check your game is IL2CPP)");
+                     "(enum + scan both empty - is this an IL2CPP build?)");
             logLine(b);
             CloseHandle(g_hProc); g_hProc = nullptr;
             pid = 0;
@@ -277,21 +335,14 @@ struct Proc {
         return true;
     }
 
-    uintptr_t g_base = 0;
-
     void detach() {
         if (g_hProc) { CloseHandle(g_hProc); g_hProc = nullptr; }
-        g_base = 0; pid = 0;
+        g_base = 0; base = 0; pid = 0;
     }
 };
 
 static Proc P;
 
-// The rest of the code still refers to P.base; keep it working by exposing g_base.
-// Replace P.base uses below with P.g_base is already done via this macro alias:
-#define __P_BASE_ALIAS 1
-
-// Helpers use P.g_base; keep a small accessor for anything that used P.base.
 static inline uintptr_t procBase() { return P.g_base; }
 
 static bool procAlive() {
