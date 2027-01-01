@@ -74,8 +74,6 @@ static HANDLE g_hProc = nullptr;
 static bool  g_attachThrottled = false;
 static DWORD g_attachNextTry   = 0;
 
-// Main module base for a pid: gives the scan a real starting point even when
-// EnumProcessModulesEx hands us nothing.
 static uintptr_t mainModuleBase(DWORD pid) {
     uintptr_t b = 0;
     HANDLE s = CreateToolhelp32Snapshot(TH32CS_SNAPMODULE | TH32CS_SNAPMODULE32, pid);
@@ -86,8 +84,8 @@ static uintptr_t mainModuleBase(DWORD pid) {
     return b;
 }
 
-// Is GameAssembly.dll loaded in this process?  That is the IL2CPP marker.
-static bool hasGameAssembly(DWORD pid, uintptr_t* outBase = nullptr) {
+// Is this process a Unity Mono game?  Mono ships mono.dll (or mono-2.0-*.dll).
+static bool hasMono(DWORD pid, uintptr_t* outBase = nullptr) {
     HANDLE h = OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ, FALSE, pid);
     if (!h) h = OpenProcess(PROCESS_VM_READ | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
     if (!h) return false;
@@ -99,7 +97,8 @@ static bool hasGameAssembly(DWORD pid, uintptr_t* outBase = nullptr) {
         for (int i = 0; i < n; ++i) {
             wchar_t nm[MAX_PATH]{};
             if (GetModuleBaseNameW(h, mods[i], nm, MAX_PATH) &&
-                _wcsicmp(nm, L"GameAssembly.dll") == 0) {
+                _wcsnicmp(nm, L"mono", 4) == 0 &&
+                wcsstr(nm, L".dll")) {
                 if (outBase) *outBase = (uintptr_t)mods[i];
                 found = true; break;
             }
@@ -109,7 +108,7 @@ static bool hasGameAssembly(DWORD pid, uintptr_t* outBase = nullptr) {
     return found;
 }
 
-// Cheap name fast-path: robrun variants (launcher included), Shipping build, etc.
+// Cheap name fast-path: the game exe and its launcher-ish siblings.
 static bool looksLikeGame(const wchar_t* name) {
     if (!name || !*name) return false;
     if (wcsstr(name, L"CrashHandler")) return false;
@@ -139,7 +138,7 @@ struct Proc {
         pid = 0; base = 0; g_base = 0;
         if (g_hProc) { CloseHandle(g_hProc); g_hProc = nullptr; }
 
-        // ---- 1) Name fast-path, confirmed by GameAssembly.dll ----
+        // ---- 1) Name fast-path, confirmed by a loaded mono*.dll ----
         HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
         if (snap == INVALID_HANDLE_VALUE) return false;
         PROCESSENTRY32W pe{ sizeof(pe) };
@@ -148,22 +147,22 @@ struct Proc {
         for (BOOL ok = Process32FirstW(snap, &pe); ok; ok = Process32NextW(snap, &pe)) {
             if (!looksLikeGame(pe.szExeFile)) continue;
             uintptr_t gb = 0;
-            bool hasGa = hasGameAssembly(pe.th32ProcessID, &gb);
+            bool isMono = hasMono(pe.th32ProcessID, &gb);
             char d[192];
-            snprintf(d, sizeof(d), "[DBG] name-match %ls pid=%lu GameAssembly=%s",
-                     pe.szExeFile, pe.th32ProcessID, hasGa ? "yes" : "no");
+            snprintf(d, sizeof(d), "[DBG] name-match %ls pid=%lu Mono=%s",
+                     pe.szExeFile, pe.th32ProcessID, isMono ? "yes" : "no");
             logLine(d);
-            if (hasGa) { bestPid = pe.th32ProcessID; break; }
+            if (isMono) { bestPid = pe.th32ProcessID; break; }
         }
 
-        // ---- 2) No confirmed name match: sweep everything for GameAssembly.dll ----
+        // ---- 2) No confirmed name match: sweep everything for mono*.dll ----
         if (!bestPid) {
             for (BOOL ok = Process32FirstW(snap, &pe); ok; ok = Process32NextW(snap, &pe)) {
                 if (pe.th32ProcessID == 0) continue;
                 uintptr_t gb = 0;
-                if (hasGameAssembly(pe.th32ProcessID, &gb)) {
+                if (hasMono(pe.th32ProcessID, &gb)) {
                     char d[192];
-                    snprintf(d, sizeof(d), "[DBG] GameAssembly.dll in: %ls pid=%lu base=0x%llX",
+                    snprintf(d, sizeof(d), "[DBG] Mono in: %ls pid=%lu base=0x%llX",
                              pe.szExeFile, pe.th32ProcessID, (unsigned long long)gb);
                     logLine(d);
                     bestPid = pe.th32ProcessID;
@@ -172,9 +171,9 @@ struct Proc {
             }
         }
 
-        // ---- 3) Still nothing: dump exes so we can see the real name ----
+        // ---- 3) Still nothing: dump exes ----
         if (!bestPid) {
-            logLine("[DBG] no IL2CPP process found - all exes:");
+            logLine("[DBG] no Unity/Mono process found - all exes:");
             for (BOOL ok = Process32FirstW(snap, &pe); ok; ok = Process32NextW(snap, &pe)) {
                 size_t len = wcslen(pe.szExeFile);
                 if (len > 4 && _wcsicmp(pe.szExeFile + len - 4, L".exe") == 0) {
@@ -188,7 +187,7 @@ struct Proc {
         CloseHandle(snap);
 
         pid = bestPid;
-        if (!pid) { logLine("[FAIL] no IL2CPP process"); return false; }
+        if (!pid) { logLine("[FAIL] no Unity/Mono process"); return false; }
 
         // ---- open with the strongest rights first ----
         g_hProc = OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ, FALSE, pid);
@@ -207,11 +206,10 @@ struct Proc {
             return false;
         }
 
-        // ============ Resolve GameAssembly.dll base ============
+        // ============ Resolve base ============
+        // IL2CPP: GameAssembly.dll.  Mono: the main game exe itself.
         g_base = 0;
-
-        // (A) Enumerate modules. Needs PROCESS_QUERY_INFORMATION, not just VM_READ.
-        uintptr_t imageBase = mainModuleBase(pid);   // seed for the scan below
+        uintptr_t imageBase = mainModuleBase(pid);
         {
             HMODULE mods[1024]; DWORD need = 0;
             BOOL okEnum = EnumProcessModulesEx(g_hProc, mods, sizeof(mods), &need, LIST_MODULES_ALL);
@@ -233,19 +231,15 @@ struct Proc {
                 }
             }
             char d[220];
-            snprintf(d, sizeof(d), "[DBG] enum ok=%d err=%lu n=%lu imageBase=0x%llX base=0x%llX",
+            snprintf(d, sizeof(d), "[DBG] enum ok=%d err=%lu imageBase=0x%llX base=0x%llX",
                      (int)okEnum, (unsigned long)eErr,
-                     (unsigned long)(need / sizeof(HMODULE)),
                      (unsigned long long)imageBase, (unsigned long long)g_base);
             logLine(d);
         }
 
-        // (B) Scan committed image pages for the il2cpp PE if the module list
-        //     didn't hand it to us. Counts each recognition stage so a miss is
-        //     diagnosable instead of just "not found".
+        // IL2CPP path: scan for the il2cpp PE if the module list missed it.
         if (!g_base) {
             uintptr_t addr = imageBase;
-            int scans = 0, mzHits = 0, peHits = 0, expHits = 0, il2cppHits = 0;
             MEMORY_BASIC_INFORMATION mbi{};
             while (VirtualQueryEx(g_hProc, (LPCVOID)addr, &mbi, sizeof(mbi))) {
                 if (mbi.State == MEM_COMMIT &&
@@ -254,23 +248,19 @@ struct Proc {
                                     PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE |
                                     PAGE_EXECUTE_WRITECOPY)) &&
                     mbi.RegionSize >= 0x1000) {
-                    ++scans;
                     WORD mz = 0;
                     if (rdOpen(g_hProc, (uintptr_t)mbi.BaseAddress, mz) && mz == 0x5A4D) {
-                        ++mzHits;
                         uint32_t peOff = 0;
                         if (rdOpen(g_hProc, (uintptr_t)mbi.BaseAddress + 0x3C, peOff) &&
                             peOff < 0x2000) {
                             uintptr_t nt = (uintptr_t)mbi.BaseAddress + peOff;
                             uint32_t sig = 0; rdOpen(g_hProc, nt, sig);
                             if (sig == 0x00004550) {
-                                ++peHits;
                                 uint32_t expRva = 0, expSize = 0;
                                 rdOpen(g_hProc, nt + 0x18 + 0x70, expRva);
                                 rdOpen(g_hProc, nt + 0x18 + 0x74, expSize);
                                 bool hasIl2 = false;
                                 if (expRva && expSize) {
-                                    ++expHits;
                                     uintptr_t exp = (uintptr_t)mbi.BaseAddress + expRva;
                                     uint32_t numNames = 0, namesRva = 0;
                                     rdOpen(g_hProc, exp + 0x18, numNames);
@@ -288,13 +278,11 @@ struct Proc {
                                                         (LPCVOID)((uintptr_t)mbi.BaseAddress + nameRva),
                                                         nbuf, sizeof(nbuf) - 1, &g) != 0);
                                         if (!okR) continue;
-                                        if (strncmp(nbuf, "il2cpp_", 7) == 0) { hasIl2 = true; break; }
-                                        if (strncmp(nbuf, "il2cpp", 6) == 0)  { hasIl2 = true; break; }
+                                        if (strncmp(nbuf, "il2cpp", 6) == 0) { hasIl2 = true; break; }
                                     }
                                 }
                                 if (hasIl2) {
                                     g_base = (uintptr_t)mbi.BaseAddress;
-                                    ++il2cppHits;
                                     char d[160];
                                     snprintf(d, sizeof(d), "[OK] scan found il2cpp image 0x%llX",
                                              (unsigned long long)g_base);
@@ -310,18 +298,16 @@ struct Proc {
                 addr = next;
                 if (addr >= 0x00007FFFFFFFFFFFULL) break;
             }
-            char d[200];
-            snprintf(d, sizeof(d), "[DBG] scan regions=%d mz=%d pe=%d exp=%d il2cpp=%d",
-                     scans, mzHits, peHits, expHits, il2cppHits);
-            logLine(d);
+        }
+
+        // Mono build (no GameAssembly.dll): the game exe base is what the chain reads from.
+        if (!g_base && imageBase) {
+            g_base = imageBase;
+            logLine("[OK] no GameAssembly.dll -> using main exe base (Mono/Unity)");
         }
 
         if (!g_base) {
-            char b[220];
-            snprintf(b, sizeof(b),
-                     "[FAIL] base=0: il2cpp image not found "
-                     "(enum + scan both empty - is this an IL2CPP build?)");
-            logLine(b);
+            logLine("[FAIL] base=0: neither GameAssembly.dll nor a main exe base resolved");
             CloseHandle(g_hProc); g_hProc = nullptr;
             pid = 0;
             return false;
@@ -569,7 +555,7 @@ static bool readHealth(uintptr_t chr, float& hp, float& mhp) {
 
 static void findOffsets() {
     g_log.clear();
-    P.detach();                       // force a fresh attempt on manual click
+    P.detach();
     g_attachThrottled = false;
     g_attachNextTry   = 0;
     if (!ensureProc()) {
