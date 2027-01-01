@@ -3,6 +3,7 @@
 
 #include <windows.h>
 #include <winternl.h>
+#include <psapi.h>
 #include <d3d11.h>
 #include <dxgi.h>
 #include <dwmapi.h>
@@ -24,6 +25,7 @@
 #pragma comment(lib, "d3d11.lib")
 #pragma comment(lib, "dxgi.lib")
 #pragma comment(lib, "dwmapi.lib")
+#pragma comment(lib, "psapi.lib")
 
 extern IMGUI_IMPL_API LRESULT ImGui_ImplWin32_WndProcHandler(HWND, UINT, WPARAM, LPARAM);
 
@@ -83,21 +85,48 @@ struct Proc {
         if (!pid) return false;
 
         // RVAs are relative to GameAssembly.dll, not the exe.
-        HANDLE ms = CreateToolhelp32Snapshot(TH32CS_SNAPMODULE | TH32CS_SNAPMODULE32, pid);
-        if (ms == INVALID_HANDLE_VALUE) return false;
-        MODULEENTRY32W me{ sizeof(me) };
-        for (BOOL ok = Module32FirstW(ms, &me); ok; ok = Module32NextW(ms, &me)) {
-            if (_wcsicmp(me.szModule, L"GameAssembly.dll") == 0) {
-                base = (uintptr_t)me.modBaseAddr;
-                break;
+        // EnumProcessModulesEx first — it doesn't depend on toolhelp's
+        // SNAPMODULE, which was returning access-denied on this box.
+        HANDLE hMod = OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ, FALSE, pid);
+        if (hMod) {
+            HMODULE mods[1024]; DWORD need = 0;
+            if (EnumProcessModulesEx(hMod, mods, sizeof(mods), &need, LIST_MODULES_ALL)) {
+                int n = (int)(need / sizeof(HMODULE));
+                if (n > (int)(sizeof(mods) / sizeof(HMODULE)))
+                    n = (int)(sizeof(mods) / sizeof(HMODULE));
+                for (int i = 0; i < n; ++i) {
+                    wchar_t name[MAX_PATH]{};
+                    if (!GetModuleBaseNameW(hMod, mods[i], name, MAX_PATH)) continue;
+                    if (_wcsicmp(name, L"GameAssembly.dll") == 0) {
+                        base = (uintptr_t)mods[i];
+                        break;
+                    }
+                }
+                if (!base && n > 0) base = (uintptr_t)mods[0];
+            }
+            CloseHandle(hMod);
+        }
+
+        // Last-resort toolhelp pass (harmless if it also fails).
+        if (!base) {
+            HANDLE ms = CreateToolhelp32Snapshot(TH32CS_SNAPMODULE | TH32CS_SNAPMODULE32, pid);
+            if (ms != INVALID_HANDLE_VALUE) {
+                MODULEENTRY32W me{ sizeof(me) };
+                for (BOOL ok = Module32FirstW(ms, &me); ok; ok = Module32NextW(ms, &me))
+                    if (_wcsicmp(me.szModule, L"GameAssembly.dll") == 0) {
+                        base = (uintptr_t)me.modBaseAddr; break;
+                    }
+                CloseHandle(ms);
             }
         }
-        if (!base) { // fallback: first module
-            MODULEENTRY32W me2{ sizeof(me2) };
-            if (Module32FirstW(ms, &me2)) base = (uintptr_t)me2.modBaseAddr;
+
+        if (!base) {
+            char b[160];
+            snprintf(b, sizeof(b), "[FAIL] attach: pid=%lu base=0x0 err=%lu", pid, GetLastError());
+            logf(b);
+            pid = 0;
+            return false;
         }
-        CloseHandle(ms);
-        if (!base) return false;
 
         g_hProc = OpenProcess(PROCESS_VM_READ | PROCESS_QUERY_INFORMATION, FALSE, pid);
         if (!g_hProc) { base = 0; pid = 0; return false; }
