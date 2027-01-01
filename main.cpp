@@ -123,7 +123,7 @@ struct Proc {
         if (!base) {
             char b[160];
             snprintf(b, sizeof(b), "[FAIL] attach: pid=%lu base=0x0 err=%lu", pid, GetLastError());
-            logf(b);
+            logLine(b);
             pid = 0;
             return false;
         }
@@ -230,7 +230,7 @@ static std::string randTitle() {
     return s;
 }
 
-static void logf(const char* s) {
+static void logLine(const char* s) {
     g_log.push_back(s);
     if (g_log.size() > 60) g_log.erase(g_log.begin());
 }
@@ -282,15 +282,15 @@ struct Report {
     int found = 0, guessed = 0, failed = 0;
     void ok(const char* n, uintptr_t v) {
         char b[256]; snprintf(b, sizeof(b), "[OK]   %-24s 0x%llX", n, (unsigned long long)v);
-        logf(b); ++found;
+        logLine(b); ++found;
     }
     void guess(const char* n, uintptr_t v) {
         char b[256]; snprintf(b, sizeof(b), "[WARN] %-24s 0x%llX (sig)", n, (unsigned long long)v);
-        logf(b); ++guessed;
+        logLine(b); ++guessed;
     }
     void fail(const char* n, const char* w) {
         char b[256]; snprintf(b, sizeof(b), "[FAIL] %-24s %s", n, w);
-        logf(b); ++failed;
+        logLine(b); ++failed;
     }
 };
 
@@ -366,8 +366,8 @@ static void findOffsets() {
         char b[200];
         snprintf(b, sizeof(b), "[FAIL] attach: pid=%lu base=0x%llX err=%lu",
                  P.pid, (unsigned long long)P.base, GetLastError());
-        logf(b);
-        logf("  process=ROB RUN.exe  module=GameAssembly.dll (+fallback)");
+        logLine(b);
+        logLine("  process=ROB RUN.exe  module=GameAssembly.dll (+fallback)");
         return;
     }
     Report R;
@@ -393,11 +393,11 @@ static void findOffsets() {
             R.ok("BattleCharacterModel[0]", chr);
             float hp=0.f, mhp=0.f;
             if (readHealth(chr, hp, mhp)) {
-                char b[128]; snprintf(b, sizeof(b), "[INFO] hp=%.1f / %.1f", hp, mhp); logf(b);
+                char b[128]; snprintf(b, sizeof(b), "[INFO] hp=%.1f / %.1f", hp, mhp); logLine(b);
             }
             int team = -1;
             if (rdProc(chr + OFF_CHAR_TEAM, team) && team >= 0 && team < 16) {
-                char b[128]; snprintf(b, sizeof(b), "[INFO] team=%d", team); logf(b);
+                char b[128]; snprintf(b, sizeof(b), "[INFO] team=%d", team); logLine(b);
             }
         } else R.fail("BattleCharacterModel", "0x20 chain");
     } else R.fail("Player[0]", "chain failed (not in battle?)");
@@ -407,7 +407,7 @@ static void findOffsets() {
     if (plist && pcount > 0 && pcount < MAX_PLAYERS) {
         char b[128]; snprintf(b, sizeof(b), "[INFO] playerlist 0x%llX count=%d",
                               (unsigned long long)plist, pcount);
-        logf(b);
+        logLine(b);
     } else R.fail("PlayerList", "null or bad count");
 
     uintptr_t cars  = ptrProc(bm + OFF_BM_CARS);
@@ -436,7 +436,7 @@ static void findOffsets() {
 
     char s[128]; snprintf(s, sizeof(s), "[DONE] found=%d guessed=%d failed=%d",
                           R.found, R.guessed, R.failed);
-    logf(s);
+    logLine(s);
 }
 
 // ============================ PROJECTION ====================================
@@ -1272,7 +1272,7 @@ int main() {
     makeGengarTexture(dev);
 
     if (ensureProc()) g_gameHwnd = findGameWindow();
-    logf("[INIT] Robrun Wraith  --  INSERT toggles menu, END quits");
+    logLine("[INIT] Robrun Wraith  --  INSERT toggles menu, END quits");
 
     static bool prevMenuDown = false;
     static bool prevOpen = false;
