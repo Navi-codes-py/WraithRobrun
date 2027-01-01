@@ -74,6 +74,16 @@ struct Proc {
     uintptr_t base = 0;
     DWORD pid = 0;
 
+    template<typename T> bool rdOpen(HANDLE h, uintptr_t a, T& o) const {
+        if (!a || !h) return false;
+        SIZE_T g = 0;
+        if (g_ntRead) {
+            NTSTATUS st = g_ntRead(h, (PVOID)a, &o, sizeof(T), &g);
+            return st == 0 && g == sizeof(T);
+        }
+        return ReadProcessMemory(h, (LPCVOID)a, &o, sizeof(T), &g) && g == sizeof(T);
+    }
+
     bool attach() {
         if (base && g_hProc) return true;
         pid = 0; base = 0;
@@ -105,32 +115,100 @@ struct Proc {
             return false;
         }
 
-        // Resolve GameAssembly.dll base via the handle we already hold.
-        HMODULE mods[1024]; DWORD need = 0;
-        if (EnumProcessModulesEx(g_hProc, mods, sizeof(mods), &need, LIST_MODULES_ALL)) {
-            int n = (int)(need / sizeof(HMODULE));
-            if (n > (int)(sizeof(mods) / sizeof(HMODULE)))
-                n = (int)(sizeof(mods) / sizeof(HMODULE));
-            for (int i = 0; i < n; ++i) {
-                wchar_t name[MAX_PATH]{};
-                if (!GetModuleBaseNameW(g_hProc, mods[i], name, MAX_PATH)) continue;
-                if (_wcsicmp(name, L"GameAssembly.dll") == 0) {
-                    base = (uintptr_t)mods[i];
-                    break;
+        // Resolve GameAssembly.dll base. EnumProcessModulesEx is filtered by EAC,
+        // so walk the PEB loader list from the handle we already hold.
+        base = 0;
+        {
+            using pNtQIP = NTSTATUS(NTAPI*)(HANDLE, PROCESSINFOCLASS, PVOID, ULONG, PULONG);
+            HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
+            pNtQIP NtQueryInformationProcess =
+                ntdll ? (pNtQIP)GetProcAddress(ntdll, "NtQueryInformationProcess") : nullptr;
+
+            PROCESS_BASIC_INFORMATION pbi{};
+            ULONG retLen = 0;
+            NTSTATUS pbiSt = -1;
+            if (NtQueryInformationProcess) {
+                pbiSt = NtQueryInformationProcess(g_hProc, ProcessBasicInformation,
+                                                  &pbi, sizeof(pbi), &retLen);
+            }
+            {
+                char dbg[160];
+                snprintf(dbg, sizeof(dbg), "[DBG] NtQueryInformationProcess st=0x%lX peb=0x%llX",
+                         (unsigned long)pbiSt, (unsigned long long)pbi.PebBaseAddress);
+                logLine(dbg);
+            }
+            if (pbiSt == 0 && pbi.PebBaseAddress) {
+                // PEB->Ldr at +0x18 (x64); PEB_LDR_DATA.InLoadOrderModuleList at +0x10.
+                uintptr_t ldr = 0;
+                if (rdOpen(g_hProc, (uintptr_t)pbi.PebBaseAddress + 0x18, ldr) && ldr) {
+                    uintptr_t head = 0;
+                    if (rdOpen(g_hProc, ldr + 0x10, head) && head) {
+                        uintptr_t cur = head;
+                        for (int guard = 0; guard < 512; ++guard) {
+                            uintptr_t next = 0;
+                            if (!rdOpen(g_hProc, cur, next)) break;
+
+                            // LDR_DATA_TABLE_ENTRY: DllBase +0x30, BaseDllName {Length +0x58, Buffer +0x60}
+                            uintptr_t dllBase = 0;
+                            USHORT  nameLen = 0;
+                            uintptr_t nameBuf = 0;
+                            if (rdOpen(g_hProc, cur + 0x30, dllBase) &&
+                                rdOpen(g_hProc, cur + 0x58, nameLen) &&
+                                rdOpen(g_hProc, cur + 0x60, nameBuf) &&
+                                dllBase && nameLen && nameBuf && nameLen < MAX_PATH * sizeof(wchar_t)) {
+                                wchar_t name[MAX_PATH]{};
+                                SIZE_T g = 0;
+                                NTSTATUS rs = g_ntRead
+                                    ? g_ntRead(g_hProc, (PVOID)nameBuf, name, nameLen, &g)
+                                    : (ReadProcessMemory(g_hProc, (LPCVOID)nameBuf, name, nameLen, &g)
+                                       ? 0 : -1);
+                                if (rs == 0) {
+                                    name[nameLen / sizeof(wchar_t)] = 0;
+                                    if (_wcsicmp(name, L"GameAssembly.dll") == 0) {
+                                        base = dllBase;
+                                        break;
+                                    }
+                                }
+                            }
+                            if (next == head) break;
+                            cur = next;
+                        }
+                    }
                 }
             }
-            if (!base && n > 0) base = (uintptr_t)mods[0];
+        }
+
+        // Last-resort fallback: some EAC configs allow EnumProcessModulesEx even
+        // when the PEB walk is unavailable.
+        if (!base) {
+            HMODULE mods[1024]; DWORD need = 0;
+            if (EnumProcessModulesEx(g_hProc, mods, sizeof(mods), &need, LIST_MODULES_ALL)) {
+                int n = (int)(need / sizeof(HMODULE));
+                if (n > (int)(sizeof(mods) / sizeof(HMODULE)))
+                    n = (int)(sizeof(mods) / sizeof(HMODULE));
+                for (int i = 0; i < n; ++i) {
+                    wchar_t nm[MAX_PATH]{};
+                    if (!GetModuleBaseNameW(g_hProc, mods[i], nm, MAX_PATH)) continue;
+                    if (_wcsicmp(nm, L"GameAssembly.dll") == 0) { base = (uintptr_t)mods[i]; break; }
+                }
+            }
         }
 
         if (!base) {
             char b[200];
             snprintf(b, sizeof(b),
-                     "[FAIL] base=0: GameAssembly.dll not in module list (policy? err=%lu)",
-                     GetLastError());
+                     "[FAIL] base=0: GameAssembly.dll not found "
+                     "(PEB walk + EnumProcessModulesEx both empty)");
             logLine(b);
             CloseHandle(g_hProc); g_hProc = nullptr;
             pid = 0;
             return false;
+        }
+        {
+            char b[160];
+            snprintf(b, sizeof(b), "[OK] attached pid=%lu base=0x%llX",
+                     pid, (unsigned long long)base);
+            logLine(b);
         }
         return true;
     }
@@ -138,16 +216,6 @@ struct Proc {
     void detach() {
         if (g_hProc) { CloseHandle(g_hProc); g_hProc = nullptr; }
         base = 0; pid = 0;
-    }
-
-    template<typename T> bool rdOpen(HANDLE h, uintptr_t a, T& o) const {
-        if (!a || !h) return false;
-        SIZE_T g = 0;
-        if (g_ntRead) {
-            NTSTATUS st = g_ntRead(h, (PVOID)a, &o, sizeof(T), &g);
-            return st == 0 && g == sizeof(T);
-        }
-        return ReadProcessMemory(h, (LPCVOID)a, &o, sizeof(T), &g) && g == sizeof(T);
     }
 };
 
@@ -369,12 +437,9 @@ static bool readHealth(uintptr_t chr, float& hp, float& mhp) {
 
 static void findOffsets() {
     g_log.clear();
+    P.detach();                       // force a fresh attempt on manual click
     if (!ensureProc()) {
-        char b[200];
-        snprintf(b, sizeof(b), "[FAIL] attach: pid=%lu base=0x%llX err=%lu",
-                 P.pid, (unsigned long long)P.base, GetLastError());
-        logLine(b);
-        logLine("  process=ROB RUN.exe  module=GameAssembly.dll (+fallback)");
+        logLine("[FAIL] not attached — see lines above");
         return;
     }
     Report R;
