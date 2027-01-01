@@ -890,6 +890,10 @@ static void Sidebar(float x, float y, float w, float h, float alpha) {
                     act ? colA(IM_COL32(200,180,240,220), alpha) : colA(IM_COL32(55,55,60,255), alpha), kTabSubs[i]);
     }
     ImGui::PopStyleVar();
+
+    // Grow parent bounds to cover what we just drew with absolute cursor moves
+    ImGui::SetCursorScreenPos(ImVec2(x, y));
+    ImGui::Dummy(ImVec2(w, h));
 }
 
 // ============================ MODULE ROW ====================================
@@ -1032,6 +1036,10 @@ static void Center(float x, float y, float w, float h) {
             break;
         }
     }
+
+    // Grow parent bounds for the absolute cursor moves above
+    ImGui::SetCursorScreenPos(ImVec2(x, y));
+    ImGui::Dummy(ImVec2(w, h));
 }
 
 // ============================ RIGHT =========================================
@@ -1102,12 +1110,16 @@ static void Right(float x, float y, float w, float h) {
                     config_bone==i?IM_COL32(255,255,255,255):IM_COL32(120,120,130,255), names[i]);
         ImGui::PopID();
     }
+
+    // Grow parent bounds for the absolute cursor moves above
+    ImGui::SetCursorScreenPos(ImVec2(x, y));
+    ImGui::Dummy(ImVec2(w, h));
 }
 
 // ============================ MENU ==========================================
 static void drawMenu() {
     const float W = 1000.f, H = 640.f;
-    ImGui::SetNextWindowSize(ImVec2(W, H), ImGuiCond_FirstUseEver);
+    ImGui::SetNextWindowSize(ImVec2(W, H), ImGuiCond_Always);
     ImGui::SetNextWindowPos(ImVec2((g_sw-W)*0.5f, (g_sh-H)*0.5f), ImGuiCond_FirstUseEver);
     ImGui::Begin("##wraith", &cfg_open,
         ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoScrollbar
