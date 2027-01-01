@@ -91,21 +91,79 @@ static bool hasMono(DWORD pid, uintptr_t* outBase = nullptr) {
     if (!h) return false;
     bool found = false;
     HMODULE mods[1024]; DWORD need = 0;
-    if (EnumProcessModulesEx(h, mods, sizeof(mods), &need, LIST_MODULES_ALL)) {
-        int n = (int)(need / sizeof(HMODULE));
-        if (n > (int)(sizeof(mods)/sizeof(HMODULE))) n = (int)(sizeof(mods)/sizeof(HMODULE));
-        for (int i = 0; i < n; ++i) {
-            wchar_t nm[MAX_PATH]{};
-            if (GetModuleBaseNameW(h, mods[i], nm, MAX_PATH) &&
-                _wcsnicmp(nm, L"mono", 4) == 0 &&
-                wcsstr(nm, L".dll")) {
-                if (outBase) *outBase = (uintptr_t)mods[i];
-                found = true; break;
-            }
+    BOOL ok = EnumProcessModulesEx(h, mods, sizeof(mods), &need, LIST_MODULES_ALL);
+    DWORD err = ok ? 0 : GetLastError();
+    int n = ok ? (int)(need / sizeof(HMODULE)) : 0;
+    if (n > (int)(sizeof(mods)/sizeof(HMODULE))) n = (int)(sizeof(mods)/sizeof(HMODULE));
+    for (int i = 0; i < n; ++i) {
+        wchar_t nm[MAX_PATH]{};
+        if (GetModuleBaseNameW(h, mods[i], nm, MAX_PATH) &&
+            _wcsnicmp(nm, L"mono", 4) == 0 &&
+            wcsstr(nm, L".dll")) {
+            if (outBase) *outBase = (uintptr_t)mods[i];
+            found = true; break;
         }
+    }
+    if (!found && n == 0) {
+        char d[128];
+        snprintf(d, sizeof(d), "[DBG] hasMono pid=%lu enum ok=%d err=%lu mods=0",
+                 pid, (int)ok, (unsigned long)err);
+        logLine(d);
     }
     CloseHandle(h);
     return found;
+}
+
+// EAC makes EnumProcessModulesEx blind, so confirm the runtime by scanning
+// committed memory for a marker string instead.
+static bool scanMarker(DWORD pid, const char* marker,
+                       uintptr_t* outAddr = nullptr, uintptr_t* outBase = nullptr) {
+    HANDLE h = OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ, FALSE, pid);
+    if (!h) h = OpenProcess(PROCESS_VM_READ | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    if (!h) return false;
+
+    const size_t mlen = strlen(marker);
+    uintptr_t addr = 0;
+    MEMORY_BASIC_INFORMATION mbi{};
+    bool hit = false;
+    std::vector<BYTE> buf;
+
+    while (VirtualQueryEx(h, (LPCVOID)addr, &mbi, sizeof(mbi))) {
+        uintptr_t next = (uintptr_t)mbi.BaseAddress + mbi.RegionSize;
+        if (next <= addr) break;
+        if (mbi.State == MEM_COMMIT &&
+            (mbi.Protect & (PAGE_READONLY | PAGE_READWRITE | PAGE_WRITECOPY |
+                            PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE |
+                            PAGE_EXECUTE_WRITECOPY)) &&
+            !(mbi.Protect & PAGE_GUARD) &&
+            mbi.RegionSize >= 0x1000) {
+
+            const size_t CHUNK = 0x10000;
+            for (uintptr_t off = 0; off < mbi.RegionSize; off += CHUNK) {
+                size_t want = (size_t)std::min<size_t>(CHUNK, (size_t)(mbi.RegionSize - off));
+                buf.resize(want);
+                SIZE_T got = 0;
+                uintptr_t p = (uintptr_t)mbi.BaseAddress + off;
+                bool ok = g_ntRead ? (g_ntRead(h, (PVOID)p, buf.data(), want, &got) == 0)
+                                   : (ReadProcessMemory(h, (LPCVOID)p, buf.data(), want, &got) != 0);
+                if (!ok || got < mlen) continue;
+                for (size_t i = 0; i + mlen <= got; ++i) {
+                    if (memcmp(&buf[i], marker, mlen) == 0) {
+                        if (outAddr) *outAddr = p + i;
+                        if (outBase) *outBase = (uintptr_t)mbi.AllocationBase;
+                        hit = true;
+                        break;
+                    }
+                }
+                if (hit) break;
+            }
+        }
+        if (hit) break;
+        addr = next;
+        if (addr >= 0x00007FFFFFFFFFFFULL) break;
+    }
+    CloseHandle(h);
+    return hit;
 }
 
 // Cheap name fast-path: the game exe and its launcher-ish siblings.
@@ -138,7 +196,7 @@ struct Proc {
         pid = 0; base = 0; g_base = 0;
         if (g_hProc) { CloseHandle(g_hProc); g_hProc = nullptr; }
 
-        // ---- 1) Name fast-path, confirmed by a loaded mono*.dll ----
+        // ---- 1) Name fast-path, confirmed by a loaded mono*.dll or a memory marker ----
         HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
         if (snap == INVALID_HANDLE_VALUE) return false;
         PROCESSENTRY32W pe{ sizeof(pe) };
@@ -153,6 +211,21 @@ struct Proc {
                      pe.szExeFile, pe.th32ProcessID, isMono ? "yes" : "no");
             logLine(d);
             if (isMono) { bestPid = pe.th32ProcessID; break; }
+
+            // Module enum is blind on EAC — confirm the runtime by scanning memory.
+            uintptr_t a = 0;
+            if (scanMarker(pe.th32ProcessID, "GameAssembly.dll", &a)) {
+                snprintf(d, sizeof(d), "[DBG] scan: GameAssembly.dll in pid=%lu", pe.th32ProcessID);
+                logLine(d); bestPid = pe.th32ProcessID; break;
+            }
+            if (scanMarker(pe.th32ProcessID, "il2cpp_init", &a)) {
+                snprintf(d, sizeof(d), "[DBG] scan: il2cpp_init in pid=%lu", pe.th32ProcessID);
+                logLine(d); bestPid = pe.th32ProcessID; break;
+            }
+            if (scanMarker(pe.th32ProcessID, "mono_image_open_from_data", &a)) {
+                snprintf(d, sizeof(d), "[DBG] scan: mono_image_open_from_data in pid=%lu", pe.th32ProcessID);
+                logLine(d); bestPid = pe.th32ProcessID; break;
+            }
         }
 
         // ---- 2) No confirmed name match: sweep everything for mono*.dll ----
@@ -187,7 +260,10 @@ struct Proc {
         CloseHandle(snap);
 
         pid = bestPid;
-        if (!pid) { logLine("[FAIL] no Unity/Mono process"); return false; }
+        if (!pid) {
+            logLine("[FAIL] no Unity/Mono process (enum blind + scan found no marker)");
+            return false;
+        }
 
         // ---- open with the strongest rights first ----
         g_hProc = OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ, FALSE, pid);
@@ -956,9 +1032,9 @@ static void makeGengarTexture(ID3D11Device* dev) {
     td.Usage = D3D11_USAGE_DEFAULT;
     td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
 
-    D3D11_SUBRESOURCE_DATA sd{ px, S*4, 0 };
+    D3D11_SUBRESOURCE_DATA sd2{ px, S*4, 0 };
     ID3D11Texture2D* tex = nullptr;
-    if (FAILED(dev->CreateTexture2D(&td, &sd, &tex))) return;
+    if (FAILED(dev->CreateTexture2D(&td, &sd2, &tex))) return;
 
     D3D11_SHADER_RESOURCE_VIEW_DESC sv{};
     sv.Format = td.Format;
