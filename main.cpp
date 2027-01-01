@@ -68,7 +68,7 @@ static void initNativeRead() {
 }
 
 // ============================ PROCESS =======================================
-static HANDLE g_hProc = nullptr;   // forward-declared so Proc::attach() can set it
+static HANDLE g_hProc = nullptr;
 
 struct Proc {
     uintptr_t base = 0;
@@ -77,6 +77,7 @@ struct Proc {
     bool attach() {
         if (base && g_hProc) return true;
         pid = 0; base = 0;
+        if (g_hProc) { CloseHandle(g_hProc); g_hProc = nullptr; }
 
         HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
         if (snap == INVALID_HANDLE_VALUE) return false;
@@ -86,52 +87,51 @@ struct Proc {
         CloseHandle(snap);
         if (!pid) return false;
 
-        // RVAs are relative to GameAssembly.dll, not the exe.
-        // EnumProcessModulesEx first — it doesn't depend on toolhelp's
-        // SNAPMODULE, which was returning access-denied on this box.
-        HANDLE hMod = OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ, FALSE, pid);
-        if (hMod) {
-            HMODULE mods[1024]; DWORD need = 0;
-            if (EnumProcessModulesEx(hMod, mods, sizeof(mods), &need, LIST_MODULES_ALL)) {
-                int n = (int)(need / sizeof(HMODULE));
-                if (n > (int)(sizeof(mods) / sizeof(HMODULE)))
-                    n = (int)(sizeof(mods) / sizeof(HMODULE));
-                for (int i = 0; i < n; ++i) {
-                    wchar_t name[MAX_PATH]{};
-                    if (!GetModuleBaseNameW(hMod, mods[i], name, MAX_PATH)) continue;
-                    if (_wcsicmp(name, L"GameAssembly.dll") == 0) {
-                        base = (uintptr_t)mods[i];
-                        break;
-                    }
-                }
-                if (!base && n > 0) base = (uintptr_t)mods[0];
-            }
-            CloseHandle(hMod);
-        }
-
-        // Last-resort toolhelp pass (harmless if it also fails).
-        if (!base) {
-            HANDLE ms = CreateToolhelp32Snapshot(TH32CS_SNAPMODULE | TH32CS_SNAPMODULE32, pid);
-            if (ms != INVALID_HANDLE_VALUE) {
-                MODULEENTRY32W me{ sizeof(me) };
-                for (BOOL ok = Module32FirstW(ms, &me); ok; ok = Module32NextW(ms, &me))
-                    if (_wcsicmp(me.szModule, L"GameAssembly.dll") == 0) {
-                        base = (uintptr_t)me.modBaseAddr; break;
-                    }
-                CloseHandle(ms);
-            }
-        }
-
-        if (!base) {
-            char b[160];
-            snprintf(b, sizeof(b), "[FAIL] attach: pid=%lu base=0x0 err=%lu", pid, GetLastError());
+        // EAC-protected games routinely deny PROCESS_QUERY_INFORMATION from a
+        // non-elevated caller. Try the limited combo first, then widen.
+        g_hProc = OpenProcess(PROCESS_VM_READ | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+        DWORD openErr = g_hProc ? 0 : GetLastError();
+        if (!g_hProc)
+            g_hProc = OpenProcess(PROCESS_VM_READ | PROCESS_QUERY_INFORMATION, FALSE, pid);
+        if (!g_hProc)
+            g_hProc = OpenProcess(PROCESS_VM_READ, FALSE, pid);
+        if (!g_hProc) {
+            char b[200];
+            snprintf(b, sizeof(b),
+                     "[FAIL] OpenProcess pid=%lu err=%lu -> run overlay as Administrator",
+                     pid, openErr);
             logLine(b);
             pid = 0;
             return false;
         }
 
-        g_hProc = OpenProcess(PROCESS_VM_READ | PROCESS_QUERY_INFORMATION, FALSE, pid);
-        if (!g_hProc) { base = 0; pid = 0; return false; }
+        // Resolve GameAssembly.dll base via the handle we already hold.
+        HMODULE mods[1024]; DWORD need = 0;
+        if (EnumProcessModulesEx(g_hProc, mods, sizeof(mods), &need, LIST_MODULES_ALL)) {
+            int n = (int)(need / sizeof(HMODULE));
+            if (n > (int)(sizeof(mods) / sizeof(HMODULE)))
+                n = (int)(sizeof(mods) / sizeof(HMODULE));
+            for (int i = 0; i < n; ++i) {
+                wchar_t name[MAX_PATH]{};
+                if (!GetModuleBaseNameW(g_hProc, mods[i], name, MAX_PATH)) continue;
+                if (_wcsicmp(name, L"GameAssembly.dll") == 0) {
+                    base = (uintptr_t)mods[i];
+                    break;
+                }
+            }
+            if (!base && n > 0) base = (uintptr_t)mods[0];
+        }
+
+        if (!base) {
+            char b[200];
+            snprintf(b, sizeof(b),
+                     "[FAIL] base=0: GameAssembly.dll not in module list (policy? err=%lu)",
+                     GetLastError());
+            logLine(b);
+            CloseHandle(g_hProc); g_hProc = nullptr;
+            pid = 0;
+            return false;
+        }
         return true;
     }
 
@@ -160,12 +160,17 @@ static bool procAlive() {
 }
 
 static bool ensureProc() {
+    static bool  throttled = false;
+    static DWORD nextTry   = 0;
     if (P.base && g_hProc) {
         if (!procAlive()) { P.detach(); return false; }
         return true;
     }
-    if (!P.attach()) return false;
-    if (!procAlive()) { P.detach(); return false; }
+    DWORD now = GetTickCount();
+    if (throttled && now < nextTry) return false;
+    if (!P.attach()) { throttled = true; nextTry = now + 2000; return false; }
+    if (!procAlive()) { P.detach(); throttled = true; nextTry = now + 2000; return false; }
+    throttled = false;
     return true;
 }
 
